@@ -1,0 +1,6 @@
+
+# FinGuard-Eval local artifacts
+.env
+logs/
+.pytest_cache/
+.ruff_cache/
