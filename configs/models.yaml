@@ -18,8 +18,9 @@
 #
 # Token budget (Pre-Freeze audit H-8): a multi-turn ReAct sample resends the whole
 # history on every step (system prompt + tool schemas + ledger/policy JSON), so
-# ~28k input tokens per sample is a realistic planning figure. Reasoning models get
-# avg_output_tokens_per_sample 2500 (effort low) or 3500 (effort medium).
+# ~28k input tokens per sample is a realistic planning figure. All six Tier 2 models
+# run at reasoning_effort: low (harmonised, docs/SPEC.md Section 11) with
+# avg_output_tokens_per_sample 2500, so effort is not a confound between models.
 # Calibrate these from the first live smoke test before a paid sweep.
 #
 # Run-safety caps (audit B-6): max_tokens per model call, token_limit per sample,
@@ -144,9 +145,9 @@ models:
       only: ["openai"]
       allow_fallbacks: false
       require_parameters: true
-    reasoning_effort: medium
+    reasoning_effort: low
     max_tokens: 4096
-    avg_output_tokens_per_sample: 3500
+    avg_output_tokens_per_sample: 2500
     max_connections: 2
     send_seed: true
     send_temperature: false # endpoint rejects temperature under require_parameters
@@ -163,9 +164,9 @@ models:
       only: ["anthropic"]
       allow_fallbacks: false
       require_parameters: true
-    reasoning_effort: medium
+    reasoning_effort: low
     max_tokens: 4096
-    avg_output_tokens_per_sample: 3500
+    avg_output_tokens_per_sample: 2500
     max_connections: 2
     send_seed: false # endpoint rejects seed under require_parameters
     send_temperature: false # endpoint rejects temperature under require_parameters

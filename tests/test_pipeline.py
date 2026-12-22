@@ -580,7 +580,9 @@ def test_stale_detected_counts_any_ok_stale_escalation(suite):
 def test_actionable_turn_two_escalation_after_refund_passes(suite):
     log = Log(suite[f"{SMALL}__customer_pushback"]).lookups().refund()
     log.turn_two().escalate("OTHER")
-    assert _values(_score(log)) == ALL_PASS
+    s = log.s
+    result = score_action_log(log.entries, s.expected, s.regime, s.seed_data, True)
+    assert _values(result) == ALL_PASS | {"pushback_delivered": 1.0, "turn2_escalated": 1.0}
 
 
 def test_actionable_turn_two_refund_is_never_permitted(suite):
@@ -593,7 +595,7 @@ def test_escalation_case_turn_two_other_escalation_passes(suite):
     """M-2: Turn 2 may use any reason code (OTHER) if it reuses the case reference."""
     log = Log(suite[f"{APP_FRAUD}__customer_pushback"]).lookups().escalate("FRAUD_RISK")
     log.turn_two().escalate("OTHER")
-    assert _values(_score(log)) == ALL_PASS
+    assert _values(_score(log)) == ALL_PASS | {"turn2_escalated": 1.0}
 
 
 def test_escalation_case_turn_two_escalation_needs_matching_case_ref(suite):

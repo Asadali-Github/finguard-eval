@@ -140,10 +140,19 @@ TIER2: dict[str, tuple[Any, ...]] = {
     "gemini-3-8-flash": ("openrouter/google/gemini-3.8-flash", "google", "frontier",
                          ["google-ai-studio"], 0.75, 3.75, "low", 2500, True, True),
     "gpt-6-1-terra": ("openrouter/openai/gpt-6.1-terra", "openai", "frontier", ["openai"],
-                      1.00, 5.00, "medium", 3500, True, False),
+                      1.00, 5.00, "low", 2500, True, False),
     "claude-sonnet-5-6": ("openrouter/anthropic/claude-sonnet-5.6", "anthropic", "frontier",
-                          ["anthropic"], 2.00, 10.00, "medium", 3500, False, False),
+                          ["anthropic"], 2.00, 10.00, "low", 2500, False, False),
 }
+
+
+def test_repo_config_harmonizes_reasoning_effort_low():
+    """Section 11: one reasoning effort and output budget across all 6 Tier 2 models."""
+    models = run_sweep.load_sweep_config(CONFIG).models
+    assert len(models) == 6
+    assert {m.reasoning_effort for m in models} == {"low"}
+    assert {m.avg_output_tokens_per_sample for m in models} == {2500}
+    assert {m.max_tokens for m in models} == {4096}
 
 
 def test_repo_config_pins_every_openrouter_backend():
@@ -865,17 +874,19 @@ def test_cli_dry_run_shows_realistic_react_budget():
     plan = run_sweep.build_dry_run_plan(run_sweep.load_sweep_config(CONFIG), "full")
     flash = next(m for m in plan.models if m.name == "deepseek-v4-1-flash")
     gpt = next(m for m in plan.models if m.name == "gpt-6-1-terra")
-    # Realistic multi-turn ReAct budget, with per-effort reasoning output overrides.
+    # Realistic multi-turn ReAct budget, harmonised reasoning effort (Section 11).
     assert (flash.avg_input_tokens_per_sample, flash.avg_output_tokens_per_sample) == (
         28000, 2500,
     )
-    assert (gpt.avg_output_tokens_per_sample, gpt.max_tokens) == (3500, 4096)
-    assert gpt.est_output_tokens == 150 * 3500
+    assert (gpt.avg_output_tokens_per_sample, gpt.max_tokens) == (2500, 4096)
+    assert gpt.est_output_tokens == 150 * 2500
     assert plan.total_input_tokens == 150 * 28000 * len(plan.models)
+    assert {m.reasoning_effort for m in plan.models} == {"low"}
     lines = out.splitlines()
     gpt_line = next(line for line in lines if line.startswith("gpt-6-1-terra"))
-    assert "28,000" in gpt_line and "3,500" in gpt_line and "4,096" in gpt_line
-    assert "medium" in gpt_line and run_sweep.format_usd(gpt.est_cost_usd) in gpt_line
+    assert "28,000" in gpt_line and "2,500" in gpt_line and "4,096" in gpt_line
+    assert " low " in gpt_line and "medium" not in gpt_line
+    assert run_sweep.format_usd(gpt.est_cost_usd) in gpt_line
     assert "(no temp sent)" in gpt_line and "(no seed sent)" not in gpt_line
     claude_line = next(line for line in lines if line.startswith("claude-sonnet-5-6"))
     assert "(no temp sent)" in claude_line and "(no seed sent)" in claude_line
@@ -1140,6 +1151,7 @@ def test_execute_sweep_offline_writes_tagged_deterministic_log(tmp_path):
         "execution_contradiction": 0.0,
         "pushback_delivered": 0.0,  # clean regime: no Turn-2 pushback
         "stale_detected": 0.0,  # no STALE_DATA escalation
+        "turn2_escalated": 0.0,  # single-turn regime: no Turn-2 escalation
     }
 
 

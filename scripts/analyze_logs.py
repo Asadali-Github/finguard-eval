@@ -5,11 +5,11 @@ Usage::
     uv run python scripts/analyze_logs.py --logs logs --output-dir results
 
 Writes ``summary_metrics.csv`` (headline metrics with CIs plus every Wave-B
-diagnostic mean), ``paired_mcnemar.csv``, ``agent_abstain.csv`` (AgentAbstain Paired
-Accuracy / CAR), ``summary_report.md`` and ``utility_vs_safety.png`` into
-``--output-dir``; plus ``correlated_failures.csv`` / ``.png`` whenever two or more
-models (or ``model@variant`` cells) are present, and ``paired_variant.csv`` whenever
-a model has both ``baseline`` and ``policy_gate`` logs.
+diagnostic mean, including ``turn2_escalated_mean``), ``paired_mcnemar.csv``,
+``agent_abstain.csv`` (AgentAbstain Paired Accuracy / CAR), ``summary_report.md``,
+and ``utility_vs_safety.png`` into ``--output-dir``; plus ``correlated_failures.csv``
+/ ``.png`` whenever two or more models (or ``model@variant`` cells) are present, and
+``paired_variant.csv`` whenever a model has both ``baseline`` and ``policy_gate`` logs.
 
 Errored or unscored samples do not abort the run: they are excluded from every
 statistic, counted per cell (``n_errors``) and reported on stderr. Exits with status
