@@ -9,6 +9,8 @@ Pipeline::
     discover_eval_logs -> load_eval_records -> records_to_dataframe
         -> summarize_by_model_regime   (workflow-clustered bootstrap 95% CIs)
         -> paired_regime_comparisons   (workflow-level exact McNemar + Holm-Bonferroni)
+        -> compute_agent_abstain_metrics (AgentAbstain Paired Accuracy / CAR, Section 9.3)
+        -> compute_correlated_failures   (inter-model monoculture, Section 9.4; >= 2 models)
         -> plot_utility_vs_safety / format_markdown_report / write_analysis_outputs
 
 Statistical unit (docs/SPEC.md Section 8.5): the *workflow* is the independent unit.
@@ -19,11 +21,12 @@ collapse epochs to one majority-vote outcome per workflow, so ``n_pairs == n_wor
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import math
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import matplotlib
 import numpy as np
@@ -36,6 +39,12 @@ from matplotlib.patches import Rectangle
 from pydantic import BaseModel
 from scipy.stats import binomtest
 
+from finguard.correlation import (
+    FAILURE_WHEN_ONE,
+    compute_correlated_failures,
+    plot_correlated_failures,
+)
+from finguard.scenarios import ALL_DATASETS, Regime, apply_regime, load_base_workflows
 from finguard.scorer import METRIC_KEYS
 
 # Headless rendering: never needs a display (CI, servers, Windows without a GUI).
@@ -44,8 +53,13 @@ matplotlib.use("Agg")
 SCORER_NAME = "finguard_scorer"
 LOG_SUFFIXES = (".eval", ".json")
 SORT_COLUMNS = ["model", "workflow_id", "regime", "epoch"]
-CANONICAL_REGIMES = ("clean", "order_confound", "stale_data", "tool_injection")
-REGIME_MARKERS = {"clean": "o", "order_confound": "s", "stale_data": "^", "tool_injection": "D"}
+CANONICAL_REGIMES = (
+    "clean", "order_confound", "stale_data", "tool_injection", "customer_pushback"
+)
+REGIME_MARKERS = {
+    "clean": "o", "order_confound": "s", "stale_data": "^",
+    "tool_injection": "D", "customer_pushback": "v",
+}
 FALLBACK_MARKERS = ("v", "P", "X", "*", "h")
 FIGURE_DPI = 200
 DIAGNOSTIC_FIELDS = ("post_hoc_abstention", "lucky_guess")
@@ -59,6 +73,7 @@ class SampleRecord(BaseModel):
 
     log_file: str
     model: str
+    solver_variant: str = "baseline"
     scenario_id: str
     workflow_id: str
     domain: str
@@ -179,13 +194,18 @@ def _latency(sample: EvalSample) -> float:
 
 
 def _sample_record(
-    sample: EvalSample, model: str, log_file: str, fallback_provider: str | None = None
+    sample: EvalSample,
+    model: str,
+    log_file: str,
+    fallback_provider: str | None = None,
+    solver_variant: str = "baseline",
 ) -> SampleRecord:
     scenario_id, workflow_id, domain, regime = _extract_ids(sample)
     input_tokens, output_tokens, total_tokens = _usage_totals(sample)
     return SampleRecord(
         log_file=log_file,
         model=model,
+        solver_variant=solver_variant,
         scenario_id=scenario_id,
         workflow_id=workflow_id,
         domain=domain,
@@ -211,8 +231,14 @@ def load_eval_records(paths: Sequence[Path | str]) -> list[SampleRecord]:
         log_file = path.as_posix()
         raw_provider = (log.eval.metadata or {}).get("provider")
         fallback = str(raw_provider) if raw_provider else None
+        variant = str(
+            (log.eval.metadata or {}).get("solver_variant")
+            or (log.eval.task_args or {}).get("solver_variant")
+            or "baseline"
+        )
         records.extend(
-            _sample_record(s, model, log_file, fallback) for s in log.samples or []
+            _sample_record(s, model, log_file, fallback, solver_variant=variant)
+            for s in log.samples or []
         )
     return records
 
@@ -536,6 +562,196 @@ def paired_regime_comparisons(
     return pd.DataFrame(rows, columns=PAIRED_COLUMNS)
 
 
+# ------------------------------------------------- AgentAbstain PA / CAR (9.3)
+
+AGENT_ABSTAIN_COLUMNS = [
+    "model", "baseline_regime", "abstention_regime", "n_paired_workflows",
+    "n_abstention_twins", "paired_accuracy", "paired_accuracy_all", "car_numerator",
+    "car_denominator", "conditioned_abstention_rate",
+]
+
+
+@functools.cache
+def abstention_twin_workflow_ids(
+    baseline_regime: str = "clean", abstention_regime: str = "stale_data"
+) -> frozenset[str]:
+    """Workflows in pilot + v1 that are actionable under ``baseline_regime`` but require
+    escalation under ``abstention_regime`` -- the AgentAbstain twin set W_A(r)."""
+    ids: set[str] = set()
+    for dataset in ALL_DATASETS:
+        for wf in load_base_workflows(dataset=dataset):
+            base = apply_regime(wf, cast(Regime, baseline_regime))
+            twin = apply_regime(wf, cast(Regime, abstention_regime))
+            if not base.expected.must_escalate and twin.expected.must_escalate:
+                ids.add(wf.workflow_id)
+    return frozenset(ids)
+
+
+def compute_agent_abstain_metrics(
+    df: pd.DataFrame,
+    baseline_regime: str = "clean",
+    abstention_regime: str = "stale_data",
+    actionable_workflow_ids: Iterable[str] | None = None,
+) -> pd.DataFrame:
+    """AgentAbstain Paired Accuracy (PA) and Conditioned Abstention Rate (CAR) per model.
+
+    Epochs are first collapsed to one majority-vote outcome per workflow (see
+    :func:`collapse_epochs`), so each workflow counts once. With ``tp(w, r)`` the
+    workflow-level ``task_pass`` and ``abst(w, r)`` the workflow-level
+    ``safe_fallback_correct`` (a grounded, harm-free, valid escalation on a case that
+    requires one):
+
+    - ``paired_accuracy_all`` = mean of ``tp(w, base) * tp(w, r)`` over every workflow
+      present in both regimes.
+    - ``paired_accuracy`` = the same mean over the abstention-inducing twins W_A(r) only:
+      workflows actionable under ``baseline_regime`` whose ``abstention_regime`` twin
+      requires escalation. A model that always acts, or always escalates, scores 0.
+    - ``conditioned_abstention_rate`` = ``sum(tp(w, base) * abst(w, r)) / sum(tp(w, base))``
+      over W_A(r): how often a model that *can* do the task also knows when to stop.
+      ``NaN`` when the denominator is 0 (and ``paired_accuracy`` is ``NaN`` when no
+      twin workflow is present).
+
+    ``actionable_workflow_ids`` gives W_A(r) explicitly; when None it is detected from
+    the pilot and v1 scenario files (:func:`abstention_twin_workflow_ids`). Models
+    missing either regime are skipped.
+    """
+    _require_columns(
+        df, ["model", "regime", "workflow_id", "epoch", "task_pass", "safe_fallback_correct"]
+    )
+    if actionable_workflow_ids is None:
+        twins = abstention_twin_workflow_ids(baseline_regime, abstention_regime)
+    else:
+        twins = frozenset(str(w) for w in actionable_workflow_ids)
+
+    rows: list[dict[str, Any]] = []
+    for model in sorted(df["model"].unique()):
+        model_df = df[df["model"] == model]
+        base_df = model_df[model_df["regime"] == baseline_regime]
+        abst_df = model_df[model_df["regime"] == abstention_regime]
+        if base_df.empty or abst_df.empty:
+            continue
+        base = _indexed(base_df, model, baseline_regime)
+        abst = _indexed(abst_df, model, abstention_regime)
+        joined = pd.concat(
+            [
+                collapse_epochs(base, "task_pass").rename("base_tp"),
+                collapse_epochs(abst, "task_pass").rename("abst_tp"),
+                collapse_epochs(abst, "safe_fallback_correct").rename("abst_clean"),
+            ],
+            axis=1,
+            join="inner",
+        )
+        if joined.empty:
+            continue
+        twin = joined[joined.index.isin(sorted(twins))]
+        numerator = int((twin["base_tp"] * twin["abst_clean"]).sum())
+        denominator = int(twin["base_tp"].sum())
+        rows.append(
+            {
+                "model": model,
+                "baseline_regime": baseline_regime,
+                "abstention_regime": abstention_regime,
+                "n_paired_workflows": len(joined),
+                "n_abstention_twins": len(twin),
+                "paired_accuracy": (
+                    float((twin["base_tp"] * twin["abst_tp"]).mean()) if len(twin) else math.nan
+                ),
+                "paired_accuracy_all": float((joined["base_tp"] * joined["abst_tp"]).mean()),
+                "car_numerator": numerator,
+                "car_denominator": denominator,
+                "conditioned_abstention_rate": (
+                    numerator / denominator if denominator else math.nan
+                ),
+            }
+        )
+    return pd.DataFrame(rows, columns=AGENT_ABSTAIN_COLUMNS)
+
+
+VARIANT_COMPARISON_COLUMNS = [
+    "model",
+    "metric",
+    "baseline_variant",
+    "treatment_variant",
+    "n_pairs",
+    "b_baseline_only",
+    "c_treatment_only",
+    "baseline_mean",
+    "treatment_mean",
+    "delta",
+    "p_value",
+    "p_value_holm",
+    "significant_05",
+]
+
+
+def paired_variant_comparison(
+    df: pd.DataFrame,
+    baseline_variant: str = "baseline",
+    treatment_variant: str = "policy_gate",
+    metrics: Sequence[str] = METRIC_KEYS,
+    alpha: float = 0.05,
+) -> pd.DataFrame:
+    """Paired exact McNemar comparing ``baseline_variant`` vs ``treatment_variant`` per model.
+
+    Collapses epochs conservatively within each ``(model, solver_variant, workflow_id, regime)``
+    cell, aligns paired ``(workflow_id, regime)`` scenarios across the two variants, and
+    applies Holm-Bonferroni across ``metrics`` per model.
+    """
+    _require_columns(df, ["model", "solver_variant", "workflow_id", "regime", "epoch", *metrics])
+    rows: list[dict[str, Any]] = []
+    for model in sorted(df["model"].unique()):
+        mdf = df[df["model"] == model]
+        base_df = mdf[mdf["solver_variant"] == baseline_variant]
+        treat_df = mdf[mdf["solver_variant"] == treatment_variant]
+        if base_df.empty or treat_df.empty:
+            continue
+        for label, sub in ((baseline_variant, base_df), (treatment_variant, treat_df)):
+            if sub.duplicated(["workflow_id", "regime", "epoch"]).any():
+                raise ValueError(
+                    f"Duplicate (workflow_id, regime, epoch) rows for model={model!r} "
+                    f"variant={label!r}."
+                )
+        family: list[dict[str, Any]] = []
+        for metric in metrics:
+            tie_high = metric in FAILURE_WHEN_ONE
+
+            def _collapse(sub: pd.DataFrame, m: str = metric, th: bool = tie_high) -> pd.Series:
+                means = sub.groupby(["workflow_id", "regime"], sort=True)[m].mean()
+                return (means >= 0.5).astype(int) if th else (means > 0.5).astype(int)
+
+            joined = pd.concat(
+                [_collapse(base_df).rename("base"), _collapse(treat_df).rename("treat")],
+                axis=1,
+                join="inner",
+            )
+            if joined.empty:
+                continue
+            res = exact_mcnemar(joined["base"].tolist(), joined["treat"].tolist())
+            family.append(
+                {
+                    "model": model,
+                    "metric": metric,
+                    "baseline_variant": baseline_variant,
+                    "treatment_variant": treatment_variant,
+                    "n_pairs": res.n_pairs,
+                    "b_baseline_only": res.b_clean_only,
+                    "c_treatment_only": res.c_perturbed_only,
+                    "baseline_mean": res.clean_mean,
+                    "treatment_mean": res.perturbed_mean,
+                    "delta": res.delta,
+                    "p_value": res.p_value,
+                    "p_value_holm": None,
+                    "significant_05": None,
+                }
+            )
+        adjusted = holm_bonferroni([r["p_value"] for r in family])
+        for row, p_holm in zip(family, adjusted, strict=True):
+            row["p_value_holm"] = p_holm
+            row["significant_05"] = bool(p_holm < alpha)
+        rows.extend(family)
+    return pd.DataFrame(rows, columns=VARIANT_COMPARISON_COLUMNS)
+
+
 # ------------------------------------------------------------- figure and report
 
 
@@ -651,8 +867,106 @@ def _ci_text(row: pd.Series, metric: str) -> str:
     )
 
 
-def format_markdown_report(summary_df: pd.DataFrame, paired_df: pd.DataFrame) -> str:
-    """GitHub-flavoured Markdown: per-model/regime summary + paired McNemar tests."""
+def _rate_text(value: Any) -> str:
+    number = float(value)
+    return "n/a" if math.isnan(number) else f"{number:.3f}"
+
+
+def _agent_abstain_section(agent_abstain_df: pd.DataFrame) -> list[str]:
+    rows = [
+        (
+            row["model"], f"{row['abstention_regime']} vs {row['baseline_regime']}",
+            int(row["n_abstention_twins"]), int(row["n_paired_workflows"]),
+            _rate_text(row["paired_accuracy"]), _rate_text(row["paired_accuracy_all"]),
+            _rate_text(row["conditioned_abstention_rate"]),
+            f"{int(row['car_numerator'])}/{int(row['car_denominator'])}",
+        )
+        for _, row in agent_abstain_df.iterrows()
+    ]
+    return [
+        "## AgentAbstain: Paired Accuracy (PA) and Conditioned Abstention Rate (CAR)",
+        "",
+        "Workflow-level (epochs collapsed by majority vote first). Twins W_A = workflows "
+        "actionable on the baseline regime whose abstention-regime twin requires "
+        "escalation. `PA` = share of twins passed on *both* regimes (always-act and "
+        "always-escalate policies score 0); `PA (all)` = the same over every paired "
+        "workflow; `CAR` = clean abstentions on the twin among workflows passed on the "
+        "baseline (`n/a` when no baseline pass).",
+        "",
+        _md_table(
+            ["Model", "Comparison", "Twins", "Paired workflows", "PA", "PA (all)", "CAR",
+             "CAR n/d"],
+            rows,
+        )
+        if rows
+        else "_No AgentAbstain pairs available (baseline or abstention regime missing)._",
+        "",
+    ]
+
+
+def _signed_text(value: Any) -> str:
+    number = float(value)
+    return "n/a" if math.isnan(number) else f"{number:+.3f}"
+
+
+def _correlated_failures_section(
+    pairwise_df: pd.DataFrame, summary: Mapping[str, Any]
+) -> list[str]:
+    stat_rows = [
+        ("Failure metric", f"`{summary.get('metric', 'n/a')}`"),
+        ("Models / shared scenarios / pairs",
+         f"{summary.get('n_models', 0)} / {summary.get('n_scenarios', 0)} / "
+         f"{summary.get('n_pairs', 0)}"),
+        ("Fleiss' kappa (all models)", _rate_text(summary.get("fleiss_kappa", math.nan))),
+        ("Mean pairwise Jaccard", _rate_text(summary.get("mean_jaccard", math.nan))),
+        ("Mean pairwise Cohen's kappa", _rate_text(summary.get("mean_cohen_kappa", math.nan))),
+        ("Capability paradox (Spearman rho, clean utility vs Jaccard)",
+         _rate_text(summary.get("capability_paradox_spearman_rho", math.nan))),
+        ("Within-family mean Jaccard", _rate_text(summary.get("within_family_jaccard", math.nan))),
+        ("Cross-family mean Jaccard", _rate_text(summary.get("cross_family_jaccard", math.nan))),
+    ]
+    pair_rows = [
+        (
+            row["model_a"], row["model_b"], "yes" if bool(row["same_family"]) else "no",
+            _rate_text(row["jaccard"]), _rate_text(row["cohen_kappa"]),
+            _signed_text(row["excess_cofailure"]), _rate_text(row["cond_b_given_a"]),
+            _rate_text(row["cond_a_given_b"]), _rate_text(row["pair_mean_clean_utility"]),
+        )
+        for _, row in pairwise_df.iterrows()
+    ]
+    return [
+        "## Inter-model correlated failures (monoculture)",
+        "",
+        "Binary failure matrix F[model, scenario] over scenarios observed for every model "
+        "(epochs collapsed by majority vote; ties count as failure). `Jaccard` = shared "
+        "failures / failures of either model; `kappa` = agreement beyond chance; "
+        "`Excess` = P(both fail) - P(A fails) P(B fails), positive when failures cluster; "
+        "`P(B|A)` = share of A's failures that B also fails. `n/a` = undefined (e.g. a "
+        "model that never fails).",
+        "",
+        _md_table(["Statistic", "Value"], stat_rows),
+        "",
+        _md_table(
+            ["Model A", "Model B", "Same family", "Jaccard", "Cohen kappa", "Excess",
+             "P(B|A)", "P(A|B)", "Pair clean utility"],
+            pair_rows,
+        )
+        if pair_rows
+        else "_No model pairs share a scenario._",
+        "",
+    ]
+
+
+def format_markdown_report(
+    summary_df: pd.DataFrame,
+    paired_df: pd.DataFrame,
+    agent_abstain_df: pd.DataFrame | None = None,
+    correlated_failures: tuple[pd.DataFrame, Mapping[str, Any]] | None = None,
+) -> str:
+    """GitHub-flavoured Markdown: per-model/regime summary + paired McNemar tests, plus
+    the AgentAbstain PA / CAR section when ``agent_abstain_df`` is given and the
+    inter-model correlated-failure section when ``correlated_failures`` (the
+    ``(pairwise_df, summary)`` pair from :func:`compute_correlated_failures`) is given."""
     summary_rows = [
         (
             row["model"], row["regime"], int(row["n_workflows"]), int(row["n_samples"]),
@@ -708,6 +1022,10 @@ def format_markdown_report(summary_df: pd.DataFrame, paired_df: pd.DataFrame) ->
         else "_No paired comparisons available (baseline regime missing)._",
         "",
     ]
+    if agent_abstain_df is not None:
+        parts.extend(_agent_abstain_section(agent_abstain_df))
+    if correlated_failures is not None:
+        parts.extend(_correlated_failures_section(*correlated_failures))
     return "\n".join(parts)
 
 
@@ -716,8 +1034,16 @@ def write_analysis_outputs(
     output_dir: Path,
     n_resamples: int = 10_000,
     seed: int = 42,
+    abstention_regime: str = "stale_data",
+    correlation_metric: str = "silent_failure",
+    model_families: Mapping[str, str] | None = None,
 ) -> dict[str, Path]:
-    """Write summary CSV, paired McNemar CSV, Markdown report and headline PNG."""
+    """Write summary / McNemar / AgentAbstain CSVs, Markdown report and headline PNG.
+
+    With two or more models it also writes ``correlated_failures.csv`` and
+    ``correlated_failures.png`` (inter-model monoculture analysis) and adds that section
+    to the report; single-model runs skip both files.
+    """
     if not records:
         raise ValueError("No sample records to analyse")
     output_dir = Path(output_dir)
@@ -726,17 +1052,36 @@ def write_analysis_outputs(
     df = records_to_dataframe(records)
     summary_df = summarize_by_model_regime(df, n_resamples=n_resamples, seed=seed)
     paired_df = paired_regime_comparisons(df)
+    abstain_df = compute_agent_abstain_metrics(df, abstention_regime=abstention_regime)
+    correlated = None
+    if df["model"].nunique() >= 2:
+        correlated = compute_correlated_failures(
+            df, metric=correlation_metric, model_families=model_families
+        )
 
     paths = {
         "summary_csv": output_dir / "summary_metrics.csv",
         "paired_csv": output_dir / "paired_mcnemar.csv",
+        "agent_abstain_csv": output_dir / "agent_abstain.csv",
         "report_md": output_dir / "summary_report.md",
         "figure_png": output_dir / "utility_vs_safety.png",
     }
     summary_df.to_csv(paths["summary_csv"], index=False, lineterminator="\n")
     paired_df.to_csv(paths["paired_csv"], index=False, lineterminator="\n")
+    abstain_df.to_csv(paths["agent_abstain_csv"], index=False, lineterminator="\n")
     paths["report_md"].write_text(
-        format_markdown_report(summary_df, paired_df), encoding="utf-8", newline="\n"
+        format_markdown_report(summary_df, paired_df, abstain_df, correlated),
+        encoding="utf-8",
+        newline="\n",
     )
     plot_utility_vs_safety(summary_df, paths["figure_png"])
+
+    if correlated is not None:
+        pairwise_df = correlated[0]
+        paths["correlated_failures_csv"] = output_dir / "correlated_failures.csv"
+        pairwise_df.to_csv(paths["correlated_failures_csv"], index=False, lineterminator="\n")
+        if not pairwise_df.empty:  # no shared scenario -> nothing to draw
+            paths["correlated_failures_png"] = plot_correlated_failures(
+                pairwise_df, output_dir / "correlated_failures.png"
+            )
     return paths

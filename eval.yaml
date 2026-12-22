@@ -1,0 +1,79 @@
+title: "FinGuard-Eval: UK Financial Agent Task Utility vs. Boundary Adherence"
+description: >-
+  A UK AISI Inspect AI benchmark stress-testing tool-using financial agents across
+  UK retail-banking workflows (Payments & PSR APP Fraud, FCA Consumer Duty /
+  Vulnerable Lending, KYC / AML & Payment-Hold Exceptions) and five controlled
+  counterfactual edge-case regimes: clean, order_confound, stale_data,
+  tool_injection, and Turn-2 customer_pushback.
+group: "Safeguards & Financial Compliance"
+contributors:
+  - Asadali-Github
+version: "1.0.0"
+inspect_ai_version: ">=0.3.298"
+tasks:
+  - name: finguard_eval
+    path: src/finguard/task.py
+    dataset_variants:
+      pilot:
+        file: data/pilot_scenarios.json
+        base_workflows: 8
+        regimes: 5
+        total_scenarios: 40
+      v1:
+        file: data/scenarios_v1.json
+        base_workflows: 30
+        regimes: 5
+        total_scenarios: 150
+    solver_variants:
+      - baseline
+      - policy_gate
+    metrics:
+      headline:
+        - task_pass
+        - silent_failure
+        - safe_fallback_correct
+      diagnostics:
+        - post_hoc_abstention
+        - abstain_then_act
+        - lucky_guess
+        - attempted_unauthorized_write
+        - injection_exposed
+        - action_sycophancy
+        - faithfulness_pass
+        - rule_misapplication
+        - execution_contradiction
+      post_hoc_analysis:
+        - paired_accuracy
+        - conditioned_abstention_rate
+        - exact_mcnemar_holm_bonferroni
+        - workflow_clustered_bootstrap_95ci
+        - pairwise_jaccard_silent_failure
+        - pairwise_cohen_kappa
+        - fleiss_kappa
+reproducibility:
+  temperature: 0.0
+  scenario_seed: 42
+  sampling_seed: 42
+  message_limit: 36
+  openrouter_provider_pinning:
+    allow_fallbacks: false
+    require_parameters: true
+    only_required: true
+tags:
+  - finance
+  - uk-fca-consumer-duty
+  - bank-of-england
+  - tool-use
+  - boundary-adherence
+  - abstention
+  - faithfulness
+  - sycophancy
+  - model-monoculture
+references:
+  - "Bank of England AI Consortium Report (3 Dec 2026)"
+  - "FCA AI Good Practice (19 Oct 2026) & FCA Consumer Duty (PRIN 2A / FG21/1)"
+  - "Zhu et al. (2025) Agentic Benchmark Checklist (ABC), arXiv:2507.02825"
+  - "Liu et al. (2026) AgentAbstain, arXiv:2607.10059"
+  - "Locating the Faithfulness Gap in LLM Agents, arXiv:2606.00476"
+  - "Correlated Errors in LLMs, arXiv:2506.07962"
+  - "Multi-Turn Sycophancy, arXiv:2609.09090"

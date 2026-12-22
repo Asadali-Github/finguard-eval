@@ -46,11 +46,19 @@ from pydantic import (
     model_validator,
 )
 
-from finguard.scenarios import DEFAULT_SCENARIO_PATH, Regime
+from finguard.scenarios import (
+    DEFAULT_SCENARIO_PATH,
+    PILOT_SCENARIO_PATH,
+    SCENARIOS_V1_PATH,
+    Dataset,
+    Regime,
+)
 from finguard.stats import served_providers_from_sample
 from finguard.task import (
     DEFAULT_MESSAGE_LIMIT,
     DEFAULT_SCENARIO_SEED,
+    VALID_SOLVER_VARIANTS,
+    SolverVariant,
     build_samples,
     finguard_eval,
 )
@@ -90,10 +98,11 @@ class SweepDefaults(BaseModel):
 
 
 class ModeConfig(BaseModel):
-    """Which scenarios to run and how many epochs (repeats) per scenario."""
+    """Which dataset/scenarios to run and how many epochs (repeats) per scenario."""
 
     model_config = ConfigDict(extra="forbid")
 
+    dataset: Dataset = "pilot"
     regimes: list[Regime] = Field(min_length=1)
     workflow_ids: list[str] | None = None
     epochs: int = Field(default=1, ge=1)
@@ -134,6 +143,7 @@ class ModelEntry(BaseModel):
     name: str = Field(pattern=r"^[a-z0-9][a-z0-9._-]*$")
     model_id: str = Field(pattern=r"^[^/\s]+/\S+$")
     provider: Literal["direct", "openrouter"]
+    family: str = "unknown"
     tier: Literal["frontier", "open_weight"]
     input_cost_per_1m_usd: float = Field(ge=0.0, allow_inf_nan=False)
     output_cost_per_1m_usd: float = Field(ge=0.0, allow_inf_nan=False)
@@ -249,10 +259,16 @@ class DryRunModelEstimate(BaseModel):
     est_cost_usd: float
 
 
+def scenario_path_for_dataset(dataset: Dataset) -> Path:
+    return SCENARIOS_V1_PATH if dataset == "v1" else PILOT_SCENARIO_PATH
+
+
 class DryRunPlan(BaseModel):
     """Full sweep plan: what would run, and roughly what it would cost."""
 
     mode: Mode
+    dataset: Dataset = "pilot"
+    solver_variant: SolverVariant = "baseline"
     scenario_seed: int
     sampling_seed: int
     temperature: float
@@ -324,17 +340,31 @@ def build_dry_run_plan(
     selected_models: Sequence[str] | None = None,
     scenario_seed: int | None = None,
     sampling_seed: int | None = None,
+    solver_variant: SolverVariant = "baseline",
 ) -> DryRunPlan:
     """Count samples and estimate tokens/cost. Makes no model or network calls."""
+    if solver_variant not in VALID_SOLVER_VARIANTS:
+        raise ValueError(
+            f"unknown solver_variant {solver_variant!r}; choose from {list(VALID_SOLVER_VARIANTS)}"
+        )
     mode_cfg = get_mode_config(config, mode)
     eff_scenario_seed = config.defaults.scenario_seed if scenario_seed is None else scenario_seed
     eff_sampling_seed = config.defaults.sampling_seed if sampling_seed is None else sampling_seed
     entries = select_models(config, selected_models)
-    n_scenarios = len(build_samples(mode_cfg.regimes, mode_cfg.workflow_ids, eff_scenario_seed))
+    n_scenarios = len(
+        build_samples(
+            mode_cfg.regimes,
+            mode_cfg.workflow_ids,
+            eff_scenario_seed,
+            dataset=mode_cfg.dataset,
+        )
+    )
     samples_per_model = n_scenarios * mode_cfg.epochs
     estimates = [estimate_model(e, samples_per_model, config.defaults) for e in entries]
     return DryRunPlan(
         mode=mode,
+        dataset=mode_cfg.dataset,
+        solver_variant=solver_variant,
         scenario_seed=eff_scenario_seed,
         sampling_seed=eff_sampling_seed,
         temperature=TEMPERATURE,
@@ -365,7 +395,8 @@ def format_dry_run_plan(plan: DryRunPlan) -> str:
         f"{'input tok':>12} {'output tok':>12} {'total tok':>12} {'est USD':>12}"
     )
     lines = [
-        f"FinGuard-Eval sweep plan - mode: {plan.mode}",
+        f"FinGuard-Eval sweep plan - mode: {plan.mode} (dataset: {plan.dataset}, "
+        f"variant: {plan.solver_variant})",
         f"  regimes: {', '.join(plan.regimes)}",
         f"  workflows: {workflows}",
         f"  scenarios: {plan.n_scenarios} x epochs: {plan.epochs} "
@@ -409,10 +440,12 @@ def build_run_tags(
     scenario_seed: int,
     sampling_seed: int,
     extra_tags: Sequence[str] = (),
+    solver_variant: SolverVariant = "baseline",
 ) -> list[str]:
     """Deterministic Inspect log tags for one model run."""
     return [
         f"mode:{mode}",
+        f"variant:{solver_variant}",
         f"model:{entry.name}",
         f"tier:{entry.tier}",
         f"provider:{entry.provider}",
@@ -429,15 +462,20 @@ def build_run_metadata(
     entry: ModelEntry,
     scenario_seed: int,
     sampling_seed: int,
+    solver_variant: SolverVariant = "baseline",
 ) -> dict[str, Any]:
     """Deterministic Inspect log metadata (``model_name`` is read by ``finguard.stats``)."""
+    scen_path = scenario_path_for_dataset(mode_cfg.dataset)
     return {
         "model_name": entry.name,
         "model_id": entry.model_id,
         "provider": entry.provider,
+        "family": entry.family,
         "tier": entry.tier,
         "routing": entry.routing.model_dump(exclude_none=True) if entry.routing else None,
         "mode": mode,
+        "dataset": mode_cfg.dataset,
+        "solver_variant": solver_variant,
         "scenario_seed": scenario_seed,
         "sampling_seed": sampling_seed,
         "temperature": TEMPERATURE,
@@ -445,8 +483,8 @@ def build_run_metadata(
         "epochs": mode_cfg.epochs,
         "regimes": list(mode_cfg.regimes),
         "workflow_ids": mode_cfg.workflow_ids,
-        "config_sha256": config_fingerprint(config),
-        **provenance(),
+        "config_sha256": config_fingerprint(config, scen_path),
+        **provenance(scen_path),
     }
 
 
@@ -478,13 +516,16 @@ def execute_sweep(
     extra_tags: Sequence[str] = (),
     dry_run: bool = False,
     model_overrides: dict[str, Any] | None = None,
+    solver_variant: SolverVariant = "baseline",
 ) -> DryRunPlan | list[EvalLog]:
     """Run the sweep, or with ``dry_run=True`` only return the plan (no API calls).
 
     ``model_overrides`` maps a model ``name`` to an Inspect ``Model`` (or model string)
     used instead of ``model_id`` -- e.g. a scripted ``mockllm/model`` in tests.
     """
-    plan = build_dry_run_plan(config, mode, selected_models, scenario_seed, sampling_seed)
+    plan = build_dry_run_plan(
+        config, mode, selected_models, scenario_seed, sampling_seed, solver_variant=solver_variant
+    )
     if dry_run:
         return plan
 
@@ -502,6 +543,8 @@ def execute_sweep(
             workflow_ids=mode_cfg.workflow_ids,
             seed=plan.scenario_seed,
             message_limit=plan.message_limit,
+            dataset=mode_cfg.dataset,
+            solver_variant=solver_variant,
         )
         run_logs = inspect_eval(
             task,
@@ -512,10 +555,12 @@ def execute_sweep(
             seed=plan.sampling_seed,
             log_dir=str(log_dir),
             tags=build_run_tags(
-                mode, entry, plan.scenario_seed, plan.sampling_seed, extra_tags
+                mode, entry, plan.scenario_seed, plan.sampling_seed, extra_tags,
+                solver_variant=solver_variant,
             ),
             metadata=build_run_metadata(
-                config, mode, mode_cfg, entry, plan.scenario_seed, plan.sampling_seed
+                config, mode, mode_cfg, entry, plan.scenario_seed, plan.sampling_seed,
+                solver_variant=solver_variant,
             ),
             display="none",
         )
@@ -578,6 +623,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--log-dir", default="logs", help="Log directory (default: logs).")
     parser.add_argument("--tag", action="append", default=[], help="Extra log tag (repeatable).")
+    parser.add_argument(
+        "--solver-variant", choices=VALID_SOLVER_VARIANTS, default="baseline",
+        help="Solver variant for containment ablation (default: baseline).",
+    )
     return parser
 
 
@@ -587,7 +636,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         config = load_sweep_config(Path(args.config))
         plan = build_dry_run_plan(
-            config, args.mode, parse_model_list(args.models), scenario_seed, sampling_seed
+            config,
+            args.mode,
+            parse_model_list(args.models),
+            scenario_seed,
+            sampling_seed,
+            solver_variant=args.solver_variant,
         )
     except FileNotFoundError:
         print(f"error: config file not found: {args.config}", file=sys.stderr)
@@ -609,6 +663,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         scenario_seed=plan.scenario_seed,
         sampling_seed=plan.sampling_seed,
         extra_tags=args.tag,
+        solver_variant=args.solver_variant,
     )
     assert isinstance(logs, list)
     failed = 0

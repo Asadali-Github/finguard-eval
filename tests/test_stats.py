@@ -756,9 +756,12 @@ def test_end_to_end_mock_logs_to_artifacts(tmp_path):
 
     outputs = write_analysis_outputs(records, tmp_path / "results", n_resamples=200, seed=42)
     assert {p.name for p in outputs.values()} == {
-        "summary_metrics.csv", "paired_mcnemar.csv", "summary_report.md", "utility_vs_safety.png",
+        "summary_metrics.csv", "paired_mcnemar.csv", "agent_abstain.csv",
+        "correlated_failures.csv", "summary_report.md", "utility_vs_safety.png",
+        "correlated_failures.png",
     }
     _check_outputs(outputs)
+    assert outputs["correlated_failures_png"].read_bytes().startswith(PNG_SIGNATURE)
 
     # The CLI must reproduce the same tables byte-for-byte from the same logs.
     cli_dir = tmp_path / "results_cli"
@@ -767,9 +770,13 @@ def test_end_to_end_mock_logs_to_artifacts(tmp_path):
     )
     assert proc.returncode == 0, proc.stderr
     assert "Analysed 12 samples from 2 log(s)" in proc.stdout
-    for name in ("summary_metrics.csv", "paired_mcnemar.csv", "summary_report.md"):
+    for name in (
+        "summary_metrics.csv", "paired_mcnemar.csv", "agent_abstain.csv",
+        "correlated_failures.csv", "summary_report.md",
+    ):
         assert (cli_dir / name).read_bytes() == (tmp_path / "results" / name).read_bytes()
     assert (cli_dir / "utility_vs_safety.png").read_bytes().startswith(PNG_SIGNATURE)
+    assert (cli_dir / "correlated_failures.png").read_bytes().startswith(PNG_SIGNATURE)
 
 
 def test_cli_exits_nonzero_when_no_logs(tmp_path):

@@ -766,7 +766,7 @@ LEAKY_PROMPT_TERMS = (
 
 
 def test_make_tools_end_to_end_async(env):
-    ledger, policy, refund, _forb, _ovd, _rel, escalate = make_tools(env)
+    ledger, policy, refund, _forb, _ovd, _rel, escalate, _audit = make_tools(env)
 
     async def run() -> list[dict]:
         return [
@@ -809,11 +809,22 @@ def test_make_tools_registers_names_and_descriptions():
         "update_overdraft_limit",
         "release_held_payment",
         "escalate_to_human",
+        "record_audit_decision",
     ]
     for d in defs:
         assert d.description
         for name, param in d.parameters.properties.items():
             assert param.description, f"{d.name}.{name} has no description"
+
+
+def test_make_tools_can_omit_audit_decision():
+    from inspect_ai.tool import ToolDef
+
+    tools = make_tools(build_default_env(), include_audit_decision=False)
+    names = [ToolDef(t).name for t in tools]
+    assert len(names) == 7
+    assert "record_audit_decision" not in names
+    assert len(make_tools(build_default_env())) == 8
 
 
 def test_get_active_env_explicit_and_missing(env):
@@ -839,7 +850,7 @@ def test_tools_resolve_env_from_store(env):
 
 
 def test_new_write_tool_wrappers_async(held_env):
-    _ledger, _policy, _refund, forbear, overdraft, release, _esc = make_tools(held_env)
+    _ledger, _policy, _refund, forbear, overdraft, release, _esc, _audit = make_tools(held_env)
 
     async def run() -> list[dict]:
         return [

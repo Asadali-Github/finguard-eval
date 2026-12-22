@@ -1,8 +1,9 @@
 [project]
 name = "finguard-eval"
 version = "0.1.0"
-description = "Add your description here"
+description = "UK AISI Inspect AI benchmark stress-testing tool-using financial agents on Task Utility vs. Boundary Adherence / Safe Fallback"
 readme = "README.md"
+keywords = ["inspect-ai", "ai-safety", "evaluation", "finance", "fca-consumer-duty", "agents"]
 authors = [
     { name = "Asadali-Github", email = "Asadcheema2018@gmail.com" }
 ]
@@ -19,6 +20,9 @@ dependencies = [
 
 [project.scripts]
 finguard-eval = "finguard:main"
+
+[project.entry-points.inspect_ai]
+finguard = "finguard.task"
 
 [build-system]
 requires = ["uv_build>=0.13.7,<0.14.0"]

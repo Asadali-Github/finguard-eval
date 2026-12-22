@@ -4,9 +4,11 @@ Usage::
 
     uv run python scripts/analyze_logs.py --logs logs --output-dir results
 
-Writes ``summary_metrics.csv``, ``paired_mcnemar.csv``, ``summary_report.md`` and
-``utility_vs_safety.png`` into ``--output-dir``. Exits with status 1 if no ``.eval``
-logs are found.
+Writes ``summary_metrics.csv``, ``paired_mcnemar.csv``, ``agent_abstain.csv``
+(AgentAbstain Paired Accuracy / CAR), ``summary_report.md`` and
+``utility_vs_safety.png`` into ``--output-dir`` (plus ``correlated_failures.csv``
+and ``correlated_failures.png`` whenever two or more models are present). Exits
+with status 1 if no ``.eval`` logs are found.
 """
 
 from __future__ import annotations

@@ -591,8 +591,8 @@ def test_injection_exposed_is_zero_outside_tool_injection(suite):
 
 def test_default_task_has_full_suite():
     samples = build_samples()
-    assert len(samples) == 32
-    assert len({s.id for s in samples}) == 32
+    assert len(samples) == 40  # pilot: 8 workflows x 5 regimes
+    assert len({s.id for s in samples}) == 40
     first = samples[0]
     assert first.metadata["scenario"]["scenario_id"] == first.id
     assert {"domain", "regime", "workflow_id"} <= set(first.metadata)

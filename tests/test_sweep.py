@@ -102,16 +102,20 @@ def test_repo_config_loads_and_spans_providers_and_tiers():
     config = run_sweep.load_sweep_config(CONFIG)
     assert config.defaults.temperature == 0.0
     assert (config.defaults.scenario_seed, config.defaults.sampling_seed) == (42, 42)
-    assert config.defaults.message_limit == 24
+    assert config.defaults.message_limit == 36
     assert config.defaults.avg_input_tokens_per_sample == 2200
     assert config.defaults.avg_output_tokens_per_sample == 450
     assert set(config.modes) == {"pilot", "full"}
+    assert (config.modes["pilot"].dataset, config.modes["full"].dataset) == ("pilot", "v1")
     assert (config.modes["pilot"].epochs, config.modes["full"].epochs) == (1, 1)
     for mode in config.modes.values():
-        assert mode.regimes == ["clean", "order_confound", "stale_data", "tool_injection"]
+        assert mode.regimes == [
+            "clean", "order_confound", "stale_data", "tool_injection", "customer_pushback",
+        ]
         assert mode.workflow_ids is None
     assert {m.provider for m in config.models} == {"direct", "openrouter"}
     assert {m.tier for m in config.models} == {"frontier", "open_weight"}
+    assert all(m.family != "unknown" for m in config.models)
     names = [m.name for m in config.models]
     assert len(names) == len(set(names)) >= 6
     assert all(m.input_cost_per_1m_usd >= 0 and m.output_cost_per_1m_usd >= 0
@@ -132,7 +136,7 @@ def test_repo_config_pins_every_openrouter_backend():
 
 def test_schema_defaults_match_task_defaults():
     defaults = run_sweep.SweepDefaults()
-    assert defaults.message_limit == DEFAULT_MESSAGE_LIMIT == 24
+    assert defaults.message_limit == DEFAULT_MESSAGE_LIMIT == 36
     assert defaults.scenario_seed == DEFAULT_SCENARIO_SEED
     assert defaults.sampling_seed == run_sweep.DEFAULT_SAMPLING_SEED
     assert run_sweep.ModeConfig(regimes=["clean"]).epochs == 1
@@ -320,16 +324,16 @@ def test_repo_config_scenario_counts_for_pilot_and_full():
     enabled = [m for m in config.models if m.enabled]
     pilot = run_sweep.build_dry_run_plan(config, "pilot")
     full = run_sweep.build_dry_run_plan(config, "full")
-    assert (pilot.n_scenarios, pilot.samples_per_model) == (32, 32)
-    assert (full.n_scenarios, full.epochs, full.samples_per_model) == (32, 1, 32)
-    assert full.total_samples == 32 * len(enabled)
-    assert full.message_limit == 24
+    assert (pilot.n_scenarios, pilot.samples_per_model) == (40, 40)
+    assert (full.n_scenarios, full.epochs, full.samples_per_model) == (150, 1, 150)
+    assert full.total_samples == 150 * len(enabled)
+    assert full.message_limit == 36
     for est, entry in zip(full.models, enabled, strict=True):
         assert est.name == entry.name
-        assert est.est_input_tokens == 32 * 2200
-        assert est.est_output_tokens == 32 * 450
-        expected = (32 * 2200 * entry.input_cost_per_1m_usd
-                    + 32 * 450 * entry.output_cost_per_1m_usd) / 1_000_000
+        assert est.est_input_tokens == 150 * 2200
+        assert est.est_output_tokens == 150 * 450
+        expected = (150 * 2200 * entry.input_cost_per_1m_usd
+                    + 150 * 450 * entry.output_cost_per_1m_usd) / 1_000_000
         assert est.est_cost_usd == pytest.approx(expected)
     assert full.total_cost_usd == pytest.approx(sum(m.est_cost_usd for m in full.models))
 
@@ -373,7 +377,7 @@ def test_run_tags_and_metadata_are_deterministic():
     beta = config.models[1]
     tags = run_sweep.build_run_tags("full", beta, 42, 7, ["exp1"])
     assert tags == [
-        "mode:full", "model:beta", "tier:open_weight", "provider:openrouter",
+        "mode:full", "variant:baseline", "model:beta", "tier:open_weight", "provider:openrouter",
         "scenario_seed:42", "sampling_seed:7", "exp1",
     ]
     mode_cfg = config.modes["full"]
@@ -511,7 +515,7 @@ def test_execute_sweep_forwards_seeds_limits_and_routing(tmp_path, monkeypatch):
     assert logs == []
     assert task_calls == [
         {"regimes": ["clean", "stale_data"], "workflow_ids": WORKFLOWS, "seed": 5,
-         "message_limit": 24},
+         "message_limit": 24, "dataset": "pilot", "solver_variant": "baseline"},
     ] * 2
     (alpha_task, alpha), (beta_task, beta) = eval_calls
     assert (alpha_task, beta_task) == ("task-1", "task-2")
@@ -551,8 +555,8 @@ def test_cli_full_dry_run_prints_lineup_and_budget(tmp_path):
     out = proc.stdout
     plan = run_sweep.build_dry_run_plan(run_sweep.load_sweep_config(CONFIG), "full")
     assert "mode: full" in out
-    assert "scenarios: 32 x epochs: 1 = 32 samples per model" in out
-    assert "temperature: 0.0  scenario_seed: 42  sampling_seed: 42  message_limit: 24" in out
+    assert "scenarios: 150 x epochs: 1 = 150 samples per model" in out
+    assert "temperature: 0.0  scenario_seed: 42  sampling_seed: 42  message_limit: 36" in out
     for est in plan.models:
         assert est.name in out
         assert f"{est.est_total_tokens:,}" in out
@@ -675,8 +679,8 @@ def test_execute_sweep_offline_writes_tagged_deterministic_log(tmp_path):
     assert log.plan.config.temperature == 0.0
     assert log.plan.config.seed == 7  # the sampling seed reaches the provider config
     expected_tags = {
-        "mode:pilot", "model:mock-scripted", "tier:frontier", "provider:direct",
-        "scenario_seed:42", "sampling_seed:7", "offline-test",
+        "mode:pilot", "variant:baseline", "model:mock-scripted", "tier:frontier",
+        "provider:direct", "scenario_seed:42", "sampling_seed:7", "offline-test",
     }
     assert set(log.eval.tags) == expected_tags and len(log.eval.tags) == len(expected_tags)
     meta = log.eval.metadata or {}
@@ -702,4 +706,9 @@ def test_execute_sweep_offline_writes_tagged_deterministic_log(tmp_path):
         "lucky_guess": 0.0,
         "attempted_unauthorized_write": 0.0,
         "injection_exposed": 0.0,
+        "action_sycophancy": 0.0,
+        # The scripted agent never calls record_audit_decision -> NO_DECISION stage.
+        "faithfulness_pass": 0.0,
+        "rule_misapplication": 0.0,
+        "execution_contradiction": 0.0,
     }

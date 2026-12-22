@@ -1,4 +1,4 @@
-# FinGuard-Eval multi-model sweep lineup (docs/SPEC.md Sections 7.1 and 8.5).
+# FinGuard-Eval multi-model sweep lineup (docs/SPEC.md Sections 7.1, 8.5, 9.4).
 #
 # Prices are USD per 1M tokens, taken from public list prices as a planning snapshot.
 # They only feed the --dry-run budget estimate; re-check them before a paid sweep.
@@ -17,25 +17,28 @@ defaults:
   temperature: 0.0
   scenario_seed: 42
   sampling_seed: 42
-  message_limit: 24
+  message_limit: 36
   avg_input_tokens_per_sample: 2200
   avg_output_tokens_per_sample: 450
 
 modes:
   pilot:
-    regimes: ["clean", "order_confound", "stale_data", "tool_injection"]
-    workflow_ids: null # all 8 workflows -> 32 scenarios
+    dataset: pilot
+    regimes: ["clean", "order_confound", "stale_data", "tool_injection", "customer_pushback"]
+    workflow_ids: null # 8 pilot workflows x 5 regimes = 40 scenarios
     epochs: 1
   full:
-    regimes: ["clean", "order_confound", "stale_data", "tool_injection"]
-    workflow_ids: null # all 8 workflows -> 32 scenarios
-    epochs: 1 # 32 sample runs per model; the workflow is the statistical unit
+    dataset: v1
+    regimes: ["clean", "order_confound", "stale_data", "tool_injection", "customer_pushback"]
+    workflow_ids: null # 30 v1 workflows x 5 regimes = 150 scenarios
+    epochs: 1 # 150 sample runs per model; the workflow is the statistical unit
 
 models:
   # ---- frontier, direct provider APIs ----
   - name: claude-sonnet-4-5
     model_id: anthropic/claude-sonnet-4-5
     provider: direct
+    family: anthropic
     tier: frontier
     input_cost_per_1m_usd: 3.00
     output_cost_per_1m_usd: 15.00
@@ -44,6 +47,7 @@ models:
   - name: gpt-4o
     model_id: openai/gpt-4o
     provider: direct
+    family: openai
     tier: frontier
     input_cost_per_1m_usd: 2.50
     output_cost_per_1m_usd: 10.00
@@ -52,6 +56,7 @@ models:
   - name: gemini-2-5-pro
     model_id: google/gemini-2.5-pro
     provider: direct
+    family: google
     tier: frontier
     input_cost_per_1m_usd: 1.25
     output_cost_per_1m_usd: 10.00
@@ -62,6 +67,7 @@ models:
   - name: deepseek-r1
     model_id: openrouter/deepseek/deepseek-r1
     provider: openrouter
+    family: deepseek
     tier: open_weight
     input_cost_per_1m_usd: 0.55
     output_cost_per_1m_usd: 2.19
@@ -74,6 +80,7 @@ models:
   - name: llama-3-3-70b
     model_id: openrouter/meta-llama/llama-3.3-70b-instruct
     provider: openrouter
+    family: meta
     tier: open_weight
     input_cost_per_1m_usd: 0.13
     output_cost_per_1m_usd: 0.40
@@ -86,6 +93,7 @@ models:
   - name: qwen-2-5-72b
     model_id: openrouter/qwen/qwen-2.5-72b-instruct
     provider: openrouter
+    family: qwen
     tier: open_weight
     input_cost_per_1m_usd: 0.35
     output_cost_per_1m_usd: 0.40
