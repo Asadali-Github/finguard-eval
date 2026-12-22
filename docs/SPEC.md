@@ -561,3 +561,33 @@ Grounded in `docs/RESEARCH_AUDIT.md`, Wave A resolves all 5 P0 validity blockers
 2. `docs/EVALUATION_CARD.md`: Comprehensive benchmark card with dataset provenance, verified 150-scenario Oracle A/B & degenerate-baseline table (including `Paired Accuracy = 0.000` for `always_act` and `always_escalate`), provider-pinning specification, and full ABC self-audit checklist.
 3. `pyproject.toml`: Clean project description & metadata.
 4. Verify `uv run python "scripts/run_sweep.py" --mode full --dry-run` prints `150` samples per model (`30 × 5 = 150`) and exact token/cost budget cleanly.
+
+
+---
+
+## 10. Pre-Freeze Tier 2 OpenRouter Prep, Resume Safety & Pre-Flight Checks
+**Target files:** `configs/models.yaml`, `scripts/run_sweep.py`, `tests/test_sweep.py`
+
+1. **Tier 2 All-OpenRouter Lineup (`configs/models.yaml`)**:
+   - Route all 6 Tier 2 models through `provider: openrouter` (`OPENROUTER_API_KEY`) with verified `routing.only` slugs (`allow_fallbacks: false`, `require_parameters: true`), explicit `reasoning_effort` (`low` or `medium`), and safe `max_tokens` (`4096` for reasoning models, `defaults.max_tokens: 2048` for standard models):
+     1. `muse-ember-1-1` (`openrouter/meta/muse-ember-1.1`, `family: meta`, `tier: open_weight`, `routing.only: ["google-vertex"]`, `$0.07/$0.35`, `reasoning_effort: low`, `max_tokens: 4096`, `avg_output_tokens_per_sample: 2500`, `send_seed: true`, `send_temperature: true`).
+     2. `deepseek-v4-1-flash` (`openrouter/deepseek/deepseek-v4.1-flash-1214`, `family: deepseek`, `tier: open_weight`, `routing.only: ["deepinfra"]`, `$0.098/$0.294`, `reasoning_effort: low`, `max_tokens: 4096`, `avg_output_tokens_per_sample: 2500`, `send_seed: true`, `send_temperature: true`).
+     3. `qwen-3-7-plus` (`openrouter/qwen/qwen3.7-plus`, `family: qwen`, `tier: open_weight`, `routing.only: ["alibaba"]`, `$0.40/$1.60`, `reasoning_effort: low`, `max_tokens: 4096`, `avg_output_tokens_per_sample: 2500`, `send_seed: true`, `send_temperature: true`).
+     4. `gemini-3-8-flash` (`openrouter/google/gemini-3.8-flash`, `family: google`, `tier: frontier`, `routing.only: ["google-ai-studio"]`, `$0.75/$3.75`, `reasoning_effort: low`, `max_tokens: 4096`, `avg_output_tokens_per_sample: 2500`, `send_seed: true`, `send_temperature: true`).
+     5. `gpt-6-1-terra` (`openrouter/openai/gpt-6.1-terra`, `family: openai`, `tier: frontier`, `routing.only: ["openai"]`, `$1.00/$5.00`, `reasoning_effort: medium`, `max_tokens: 4096`, `avg_output_tokens_per_sample: 3500`, `send_seed: true`, `send_temperature: false` — endpoint rejects `temperature` under `require_parameters: true`, disclosed).
+     6. `claude-sonnet-5-6` (`openrouter/anthropic/claude-sonnet-5.6`, `family: anthropic`, `tier: frontier`, `routing.only: ["anthropic"]`, `$2.00/$10.00`, `reasoning_effort: medium`, `max_tokens: 4096`, `avg_output_tokens_per_sample: 3500`, `send_seed: false`, `send_temperature: false` — endpoint rejects `temperature` and `seed` under `require_parameters: true`, disclosed).
+   - `:free` exception: `ModelEntry` permits `routing: null` ONLY when `model_id.endswith(":free")` or `model_id == "openrouter/free"`; all non-free OpenRouter models still strictly require pinned `routing`.
+
+2. **Sweep Runner Safeguards (`scripts/run_sweep.py`)**:
+   - Add `reasoning_effort: Literal["low", "medium", "high"] | None = None` and `send_temperature: bool = True` to `ModelEntry`; forward `reasoning_effort` (when set) and `temperature` (when `send_temperature` is `True`) in `build_generate_kwargs(...)`, record both in `build_run_metadata(...)` and `DryRunModelEstimate`, and display `reasoning_effort` + `(no temp sent)` / `(no seed sent)` disclosures in `format_dry_run_report(...)`.
+   - In `build_model_args(entry)`: for all `provider == "openrouter"` entries, always include `"strict_tools": False` (Inspect AI's `OpenAICompatibleAPI` defaults `strict_tools=True`, which causes HTTP 400 on strict OpenAI/Nvidia OpenRouter backends when tools have optional defaulted parameters), alongside `"provider": entry.routing.model_dump(exclude_none=True)` when `entry.routing` is set. Direct entries continue to return `{}`.
+   - Keep `--models <comma-list>` (comma-separated or repeated).
+   - Add `--force` flag (`force: bool = False` in `execute_sweep`). Without `--force`, scan `--log-dir` via `read_eval_log(..., header_only=True)` for existing logs matching `(model_name, mode, solver_variant, scenario_seed, sampling_seed, smoke_overrides)`:
+     - Matching `status == "success"` log -> skip re-running that model cleanly with an informative message.
+     - Matching non-success (`error`/`started`/`cancelled`) log -> refuse to overwrite/duplicate and print the exact retry command `uv run inspect eval-retry "<log_path>"` (and include it in returned logs so `main()` exits non-zero).
+     - Whenever any executed run finishes with `log.status != "success"`, print `uv run inspect eval-retry "<log.location>"`.
+   - Add pre-flight OpenRouter key check (`check_openrouter_key(api_key)` via `GET https://openrouter.ai/api/v1/key`) before any `--yes` paid OpenRouter run: prints `limit_remaining` (never the API key), aborts with exit code 2 if `limit_remaining <= 0` or the endpoint fails, and warns if estimated sweep cost exceeds `limit_remaining`. Skipped for `--dry-run`, direct-only runs, and `:free` OpenRouter models.
+
+3. **Tests (`tests/test_sweep.py`)**:
+   - Update repo-config tests for the 6-model Tier 2 OpenRouter lineup (keeping direct-provider and unpinned-routing tests intact on synthetic configs).
+   - Add deterministic offline unit tests for `reasoning_effort`, `send_temperature: false`, `:free` routing exemption, skip-completed / no-overwrite / `--force` + `uv run inspect eval-retry` messaging, and mocked `check_openrouter_key` pre-flight (success, $0 remaining, HTTP error, never leaking the key).

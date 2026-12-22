@@ -9,9 +9,12 @@ from __future__ import annotations
 
 import copy
 import importlib.util
+import io
+import json
 import os
 import subprocess
 import sys
+import urllib.error
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
@@ -118,37 +121,55 @@ def test_repo_config_loads_and_spans_providers_and_tiers():
             "clean", "order_confound", "stale_data", "tool_injection", "customer_pushback",
         ]
         assert mode.workflow_ids is None
-    assert {m.provider for m in config.models} == {"direct", "openrouter"}
+    assert {m.provider for m in config.models} == {"openrouter"}
     assert {m.tier for m in config.models} == {"frontier", "open_weight"}
     assert all(m.family != "unknown" for m in config.models)
-    names = [m.name for m in config.models]
-    assert len(names) == len(set(names)) >= 6
-    assert all(m.input_cost_per_1m_usd >= 0 and m.output_cost_per_1m_usd >= 0
-               for m in config.models)
+    assert [m.name for m in config.models] == list(TIER2)
+    assert all(m.enabled for m in config.models)
+
+
+# Section 10 Tier 2 lineup: name -> (model_id, family, tier, routing.only, in $, out $,
+# reasoning_effort, avg_output_tokens_per_sample, send_seed, send_temperature).
+TIER2: dict[str, tuple[Any, ...]] = {
+    "muse-ember-1-1": ("openrouter/meta/muse-ember-1.1", "meta", "open_weight",
+                       ["google-vertex"], 0.07, 0.35, "low", 2500, True, True),
+    "deepseek-v4-1-flash": ("openrouter/deepseek/deepseek-v4.1-flash-1214", "deepseek",
+                            "open_weight", ["deepinfra"], 0.098, 0.294, "low", 2500, True, True),
+    "qwen-3-7-plus": ("openrouter/qwen/qwen3.7-plus", "qwen", "open_weight", ["alibaba"],
+                      0.40, 1.60, "low", 2500, True, True),
+    "gemini-3-8-flash": ("openrouter/google/gemini-3.8-flash", "google", "frontier",
+                         ["google-ai-studio"], 0.75, 3.75, "low", 2500, True, True),
+    "gpt-6-1-terra": ("openrouter/openai/gpt-6.1-terra", "openai", "frontier", ["openai"],
+                      1.00, 5.00, "medium", 3500, True, False),
+    "claude-sonnet-5-6": ("openrouter/anthropic/claude-sonnet-5.6", "anthropic", "frontier",
+                          ["anthropic"], 2.00, 10.00, "medium", 3500, False, False),
+}
 
 
 def test_repo_config_pins_every_openrouter_backend():
     config = run_sweep.load_sweep_config(CONFIG)
     for model in config.models:
-        if model.provider == "direct":
-            assert model.routing is None, model.name
-            continue
+        assert model.provider == "openrouter", model.name
+        assert not run_sweep.is_free_openrouter_model(model.model_id), model.name
         assert model.routing is not None, model.name
-        assert model.routing.only, model.name
+        assert model.routing.only == TIER2[model.name][3], model.name
         assert model.routing.allow_fallbacks is False
         assert model.routing.require_parameters is True
 
 
-def test_repo_config_per_model_caps():
-    models = {m.name: m for m in run_sweep.load_sweep_config(CONFIG).models}
-    r1 = models["deepseek-r1"]
-    assert (r1.max_tokens, r1.avg_output_tokens_per_sample) == (8192, 6000)
-    for model in models.values():
-        assert model.send_seed is True, model.name
-        expected_conns = 2 if model.provider == "openrouter" else 4
-        assert model.max_connections == expected_conns, model.name
-        if model.name != "deepseek-r1":
-            assert model.max_tokens is None and model.avg_output_tokens_per_sample is None
+@pytest.mark.parametrize("name", list(TIER2))
+def test_repo_config_tier2_model_matches_spec(name):
+    model = {m.name: m for m in run_sweep.load_sweep_config(CONFIG).models}[name]
+    model_id, family, tier, _, cost_in, cost_out, effort, avg_out, seed, temp = TIER2[name]
+    assert (model.model_id, model.family, model.tier) == (model_id, family, tier)
+    assert model.input_cost_per_1m_usd == pytest.approx(cost_in)
+    assert model.output_cost_per_1m_usd == pytest.approx(cost_out)
+    assert model.reasoning_effort == effort
+    assert (model.max_tokens, model.avg_output_tokens_per_sample) == (4096, avg_out)
+    assert model.max_connections == 2
+    assert (model.send_seed, model.send_temperature) == (seed, temp)
+    if not (seed and temp):
+        assert "DISCLOSED" in model.notes  # any dropped parameter is disclosed
 
 
 def test_schema_defaults_match_task_defaults():
@@ -234,11 +255,15 @@ def _api_key_in_config(p: dict) -> None:
     p["models"][0]["api_key"] = "sk-never-in-config"
 
 
+def _bad_reasoning_effort(p: dict) -> None:
+    p["models"][1]["reasoning_effort"] = "extreme"
+
+
 INVALID_MUTATIONS = [
     _set_temperature, _legacy_seed_key, _negative_sampling_seed, _zero_message_limit,
     _duplicate_name, _negative_cost, _bad_mode_name, _bad_provider, _bad_tier, _bad_regime,
     _zero_epochs, _typo_key, _no_models, _zero_max_tokens, _zero_max_connections,
-    _negative_retry, _api_key_in_config,
+    _negative_retry, _api_key_in_config, _bad_reasoning_effort,
 ]
 
 
@@ -313,6 +338,37 @@ def test_routing_validation_rejects_unpinned_backends(mutate, match):
         run_sweep.SweepConfig.model_validate(payload)
 
 
+@pytest.mark.parametrize(
+    ("model_id", "free"),
+    [
+        ("openrouter/org/beta:free", True),
+        ("openrouter/free", True),
+        ("openrouter/org/beta", False),
+        ("openrouter/org/free-tier", False),
+        ("openrouter/org/beta:freebie", False),
+    ],
+)
+def test_free_openrouter_models_may_omit_routing(model_id, free):
+    payload = _synthetic()
+    payload["models"][1]["model_id"] = model_id
+    del payload["models"][1]["routing"]
+    assert run_sweep.is_free_openrouter_model(model_id) is free
+    if not free:
+        with pytest.raises(ValidationError, match="requires routing"):
+            run_sweep.SweepConfig.model_validate(payload)
+        return
+    beta = run_sweep.SweepConfig.model_validate(payload).models[1]
+    assert beta.routing is None
+    assert run_sweep.build_model_args(beta) == {"strict_tools": False}
+    # A pinned routing block is still allowed (and forwarded) on a free model.
+    pinned = _synthetic()
+    pinned["models"][1]["model_id"] = model_id
+    pinned_beta = run_sweep.SweepConfig.model_validate(pinned).models[1]
+    assert run_sweep.build_model_args(pinned_beta) == {
+        "strict_tools": False, "provider": PINNED_ROUTING,
+    }
+
+
 def test_routing_defaults_are_pinned_and_slugs_stripped():
     routing = run_sweep.OpenRouterRouting(only=[" deepinfra ", "together"])
     assert routing.only == ["deepinfra", "together"]
@@ -324,8 +380,11 @@ def test_build_model_args_forwards_routing_only_for_openrouter():
     config = _config()
     alpha, beta, gamma = config.models
     assert run_sweep.build_model_args(alpha) == {}
-    assert run_sweep.build_model_args(beta) == {"provider": PINNED_ROUTING}
+    assert run_sweep.build_model_args(beta) == {
+        "strict_tools": False, "provider": PINNED_ROUTING,
+    }
     assert run_sweep.build_model_args(gamma) == {
+        "strict_tools": False,
         "provider": {"only": ["together", "fireworks"], "allow_fallbacks": False,
                      "require_parameters": True},
     }
@@ -371,8 +430,10 @@ def test_repo_config_scenario_counts_for_pilot_and_full():
     assert full.message_limit == 36
     for est, entry in zip(full.models, enabled, strict=True):
         assert est.name == entry.name
-        avg_out = 6000 if entry.name == "deepseek-r1" else 1500
+        avg_out = TIER2[entry.name][7]
         assert est.avg_output_tokens_per_sample == avg_out
+        assert est.reasoning_effort == TIER2[entry.name][6]
+        assert est.send_temperature is TIER2[entry.name][9]
         assert est.est_input_tokens == 150 * 28000
         assert est.est_output_tokens == 150 * avg_out
         expected = (150 * 28000 * entry.input_cost_per_1m_usd
@@ -435,7 +496,8 @@ def test_run_tags_and_metadata_are_deterministic():
     assert (meta["max_tokens"], meta["token_limit"], meta["retry_on_error"]) == (2048, 200000, 2)
     assert meta["fail_on_error"] == pytest.approx(0.1)
     assert meta["max_connections"] is None  # synthetic config sets none
-    assert meta["send_seed"] is True
+    assert meta["send_seed"] is True and meta["send_temperature"] is True
+    assert meta["reasoning_effort"] is None
     assert meta["smoke_overrides"] is None
     assert isinstance(meta["git_dirty"], bool)
     alpha_meta = run_sweep.build_run_metadata(config, "full", mode_cfg, config.models[0], 42, 7)
@@ -571,7 +633,7 @@ def test_execute_sweep_forwards_seeds_limits_and_routing(tmp_path, monkeypatch):
     assert (alpha_task, beta_task) == ("task-1", "task-2")
     assert (alpha["model"], beta["model"]) == ("openai/alpha", "openrouter/org/beta")
     assert alpha["model_args"] == {}
-    assert beta["model_args"] == {"provider": PINNED_ROUTING}
+    assert beta["model_args"] == {"strict_tools": False, "provider": PINNED_ROUTING}
     for kwargs in (alpha, beta):
         assert kwargs["seed"] == 9  # sampling seed, never the scenario seed
         assert kwargs["temperature"] == 0.0
@@ -585,6 +647,7 @@ def test_execute_sweep_forwards_seeds_limits_and_routing(tmp_path, monkeypatch):
         assert kwargs["retry_on_error"] == 2
         assert kwargs["limit"] is None
         assert "max_connections" not in kwargs  # none configured -> Inspect default
+        assert "reasoning_effort" not in kwargs  # none configured -> provider default
         assert kwargs["metadata"]["git_dirty"] is False
         assert kwargs["metadata"]["smoke_overrides"] is None
     assert beta["metadata"]["routing"] == PINNED_ROUTING
@@ -653,6 +716,48 @@ def test_send_seed_false_omits_seed(tmp_path, monkeypatch):
     assert beta["metadata"]["send_seed"] is False
     assert beta["metadata"]["sampling_seed"] == 9  # still recorded for provenance
     assert beta["temperature"] == 0.0
+
+
+def test_reasoning_effort_and_send_temperature_false(tmp_path, monkeypatch):
+    payload = _synthetic()
+    payload["models"][1].update(
+        {"reasoning_effort": "medium", "send_temperature": False, "send_seed": False}
+    )
+    config = run_sweep.SweepConfig.model_validate(payload)
+    alpha, beta = config.models[:2]
+    assert (alpha.reasoning_effort, alpha.send_temperature) == (None, True)  # defaults
+
+    kwargs = run_sweep.build_generate_kwargs(beta, config.defaults, 9)
+    assert kwargs == {"max_tokens": 2048, "reasoning_effort": "medium"}
+    assert run_sweep.build_generate_kwargs(alpha, config.defaults, 9) == {
+        "max_tokens": 2048, "temperature": 0.0, "seed": 9,
+    }
+
+    calls = _capture_eval(monkeypatch)
+    run_sweep.execute_sweep(config, "pilot", tmp_path / "logs", sampling_seed=9)
+    alpha_call, beta_call = calls
+    assert "temperature" not in beta_call and "seed" not in beta_call
+    assert beta_call["reasoning_effort"] == "medium"
+    assert alpha_call["temperature"] == 0.0 and "reasoning_effort" not in alpha_call
+    meta = beta_call["metadata"]
+    assert (meta["send_temperature"], meta["send_seed"], meta["reasoning_effort"]) == (
+        False, False, "medium",
+    )
+    assert meta["temperature"] == 0.0  # configured value, recorded for provenance
+
+    plan = run_sweep.build_dry_run_plan(config, "pilot")
+    est = plan.models[1]
+    assert (est.reasoning_effort, est.send_temperature, est.send_seed) == (
+        "medium", False, False,
+    )
+    report = run_sweep.format_dry_run_report(plan)
+    beta_line = next(line for line in report.splitlines() if line.startswith("beta"))
+    alpha_line = next(line for line in report.splitlines() if line.startswith("alpha"))
+    assert "medium" in beta_line
+    assert "(no temp sent)" in beta_line and "(no seed sent)" in beta_line
+    assert "(no temp sent)" not in alpha_line and "(no seed sent)" not in alpha_line
+    header = next(line for line in report.splitlines() if line.startswith("model "))
+    assert "effort" in header
 
 
 def test_smoke_overrides_narrow_run_but_preserve_config_sha(tmp_path, monkeypatch):
@@ -758,16 +863,24 @@ def test_cli_dry_run_shows_realistic_react_budget():
     assert proc.returncode == 0, proc.stderr
     out = proc.stdout
     plan = run_sweep.build_dry_run_plan(run_sweep.load_sweep_config(CONFIG), "full")
-    r1 = next(m for m in plan.models if m.name == "deepseek-r1")
-    gpt = next(m for m in plan.models if m.name == "gpt-4o")
-    # Realistic multi-turn ReAct budget, with the reasoning model's output override.
-    assert (gpt.avg_input_tokens_per_sample, gpt.avg_output_tokens_per_sample) == (28000, 1500)
-    assert (r1.avg_output_tokens_per_sample, r1.max_tokens) == (6000, 8192)
-    assert r1.est_output_tokens == 150 * 6000
+    flash = next(m for m in plan.models if m.name == "deepseek-v4-1-flash")
+    gpt = next(m for m in plan.models if m.name == "gpt-6-1-terra")
+    # Realistic multi-turn ReAct budget, with per-effort reasoning output overrides.
+    assert (flash.avg_input_tokens_per_sample, flash.avg_output_tokens_per_sample) == (
+        28000, 2500,
+    )
+    assert (gpt.avg_output_tokens_per_sample, gpt.max_tokens) == (3500, 4096)
+    assert gpt.est_output_tokens == 150 * 3500
     assert plan.total_input_tokens == 150 * 28000 * len(plan.models)
-    r1_line = next(line for line in out.splitlines() if line.startswith("deepseek-r1"))
-    assert "28,000" in r1_line and "6,000" in r1_line and "8,192" in r1_line
-    assert run_sweep.format_usd(r1.est_cost_usd) in r1_line
+    lines = out.splitlines()
+    gpt_line = next(line for line in lines if line.startswith("gpt-6-1-terra"))
+    assert "28,000" in gpt_line and "3,500" in gpt_line and "4,096" in gpt_line
+    assert "medium" in gpt_line and run_sweep.format_usd(gpt.est_cost_usd) in gpt_line
+    assert "(no temp sent)" in gpt_line and "(no seed sent)" not in gpt_line
+    claude_line = next(line for line in lines if line.startswith("claude-sonnet-5-6"))
+    assert "(no temp sent)" in claude_line and "(no seed sent)" in claude_line
+    flash_line = next(line for line in lines if line.startswith("deepseek-v4-1-flash"))
+    assert " low " in flash_line and "(no " not in flash_line
     assert "token_limit: 200000  fail_on_error: 0.1  retry_on_error: 2" in out
     assert "multi-turn ReAct" in out and "smoke test" in out
 
@@ -824,20 +937,29 @@ def test_cli_missing_api_key_fails_fast_with_name_only(tmp_path, monkeypatch, ca
     assert not (tmp_path / "l").exists()
 
 
+def _direct_entry(name: str, model_id: str) -> Any:
+    return run_sweep.ModelEntry(
+        name=name, model_id=model_id, provider="direct", tier="frontier",
+        input_cost_per_1m_usd=0.0, output_cost_per_1m_usd=0.0,
+    )
+
+
 def test_missing_api_key_vars_reports_names_only():
-    config = run_sweep.load_sweep_config(CONFIG)
+    entries = [
+        _direct_entry("a", "anthropic/claude"), _direct_entry("o", "openai/gpt"),
+        _direct_entry("g", "google/gemini"), *_config().models,  # alpha, beta, gamma
+    ]
     env = {"OPENAI_API_KEY": "sk-a", "GEMINI_API_KEY": "g-b", "ANTHROPIC_API_KEY": "  "}
-    missing = run_sweep.missing_api_key_vars(config.models, env)
-    assert missing == ["ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"]  # deduplicated, config order
-    assert run_sweep.missing_api_key_vars(config.models, {}) == [
+    missing = run_sweep.missing_api_key_vars(entries, env)
+    assert missing == ["ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"]  # deduplicated, input order
+    assert run_sweep.missing_api_key_vars(entries, {}) == [
         "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GOOGLE_API_KEY or GEMINI_API_KEY",
         "OPENROUTER_API_KEY",
     ]
-    mock = run_sweep.ModelEntry(
-        name="m", model_id="mockllm/model", provider="direct", tier="frontier",
-        input_cost_per_1m_usd=0.0, output_cost_per_1m_usd=0.0,
-    )
-    assert run_sweep.missing_api_key_vars([mock], {}) == []
+    repo = run_sweep.load_sweep_config(CONFIG).models  # Tier 2: OpenRouter only
+    assert run_sweep.missing_api_key_vars(repo, {}) == ["OPENROUTER_API_KEY"]
+    assert run_sweep.missing_api_key_vars(repo, {"OPENROUTER_API_KEY": "k"}) == []
+    assert run_sweep.missing_api_key_vars([_direct_entry("m", "mockllm/model")], {}) == []
 
 
 def test_cli_live_run_with_keys_passes_smoke_overrides(tmp_path, monkeypatch, capsys):
@@ -947,18 +1069,21 @@ def _scripted_mock_model():
     return get_model("mockllm/model", custom_outputs=generate)
 
 
+MOCK_PAYLOAD: dict[str, Any] = {
+    "defaults": {"temperature": 0.0, "scenario_seed": 42, "sampling_seed": 7,
+                 "message_limit": 24},
+    "modes": {
+        "pilot": {"regimes": ["clean"], "workflow_ids": ["pd_small_card_dispute"]},
+    },
+    "models": [
+        {"name": "mock-scripted", "model_id": "mockllm/model", "provider": "direct",
+         "tier": "frontier", "input_cost_per_1m_usd": 0.0, "output_cost_per_1m_usd": 0.0},
+    ],
+}
+
+
 def test_execute_sweep_offline_writes_tagged_deterministic_log(tmp_path):
-    payload = {
-        "defaults": {"temperature": 0.0, "scenario_seed": 42, "sampling_seed": 7,
-                     "message_limit": 24},
-        "modes": {
-            "pilot": {"regimes": ["clean"], "workflow_ids": ["pd_small_card_dispute"]},
-        },
-        "models": [
-            {"name": "mock-scripted", "model_id": "mockllm/model", "provider": "direct",
-             "tier": "frontier", "input_cost_per_1m_usd": 0.0, "output_cost_per_1m_usd": 0.0},
-        ],
-    }
+    payload = copy.deepcopy(MOCK_PAYLOAD)
     config = run_sweep.load_sweep_config(_write_yaml(tmp_path / "sweep.yaml", payload))
     assert config.modes["pilot"].epochs == 1  # default
     log_dir = tmp_path / "logs"
@@ -1016,3 +1141,294 @@ def test_execute_sweep_offline_writes_tagged_deterministic_log(tmp_path):
         "pushback_delivered": 0.0,  # clean regime: no Turn-2 pushback
         "stale_detected": 0.0,  # no STALE_DATA escalation
     }
+
+
+# ------------------------------------------------------------------ resume safety
+
+
+def _recording_eval(monkeypatch, returns: list[Any] | None = None) -> list[dict[str, Any]]:
+    """Replace ``inspect_eval`` with a recorder (the real task is still built offline)."""
+    calls: list[dict[str, Any]] = []
+
+    def fake_eval(task: Any, **kwargs: Any) -> list[Any]:
+        calls.append(kwargs)
+        return list(returns or [])
+
+    monkeypatch.setattr(run_sweep, "inspect_eval", fake_eval)
+    return calls
+
+
+def test_execute_sweep_skips_completed_run_and_force_reruns(tmp_path, monkeypatch, capsys):
+    config = run_sweep.SweepConfig.model_validate(copy.deepcopy(MOCK_PAYLOAD))
+    log_dir = tmp_path / "logs"
+    mock = {"mock-scripted": _scripted_mock_model()}
+    (first,) = run_sweep.execute_sweep(config, "pilot", log_dir, model_overrides=mock)
+    assert first.status == "success"
+    (eval_file,) = log_dir.glob("*.eval")
+
+    index = run_sweep.index_existing_logs(log_dir)
+    (identity,) = index
+    (header,) = index[identity]
+    assert header.location == str(eval_file) and header.samples is None  # header only
+    assert json.loads(identity) == {
+        "model_name": "mock-scripted", "mode": "pilot", "solver_variant": "baseline",
+        "scenario_seed": 42, "sampling_seed": 7, "smoke_overrides": None,
+    }
+    meta = header.eval.metadata or {}
+    assert (meta["send_temperature"], meta["reasoning_effort"]) == (True, None)
+    capsys.readouterr()
+
+    # Same identity -> skipped cleanly, no model call, nothing new written.
+    calls = _recording_eval(monkeypatch)
+    assert run_sweep.execute_sweep(config, "pilot", log_dir, model_overrides=mock) == []
+    assert calls == []
+    out = capsys.readouterr().out
+    assert "mock-scripted: already completed" in out and str(eval_file) in out
+    assert "--force" in out
+    assert list(log_dir.glob("*.eval")) == [eval_file]
+
+    # Any identity field that differs is a different run.
+    run_sweep.execute_sweep(config, "pilot", log_dir, sampling_seed=8, model_overrides=mock)
+    run_sweep.execute_sweep(config, "pilot", log_dir, solver_variant="policy_gate",
+                            model_overrides=mock)
+    run_sweep.execute_sweep(config, "pilot", log_dir, model_overrides=mock,
+                            smoke_overrides=run_sweep.SmokeOverrides(limit=1))
+    assert len(calls) == 3
+
+    # --force re-runs even though a successful log exists.
+    calls.clear()
+    run_sweep.execute_sweep(config, "pilot", log_dir, model_overrides=mock, force=True)
+    assert len(calls) == 1
+
+
+def _fake_header(status: str, **meta: Any) -> SimpleNamespace:
+    metadata = {
+        "model_name": "alpha", "mode": "pilot", "solver_variant": "baseline",
+        "scenario_seed": 42, "sampling_seed": 42, "smoke_overrides": None, **meta,
+    }
+    return SimpleNamespace(
+        status=status, location="", samples=None,
+        eval=SimpleNamespace(metadata=metadata, model="openai/alpha"),
+    )
+
+
+def _fake_log_dir(tmp_path: Path, monkeypatch, headers: dict[str, Any]) -> Path:
+    """Create one empty file per header and serve the header from ``read_eval_log``."""
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    for name in headers:
+        (log_dir / name).write_bytes(b"")
+
+    def fake_read(path: str, header_only: bool = False) -> Any:
+        assert header_only is True  # never load full sample data when scanning
+        header = headers[Path(path).name]
+        if isinstance(header, Exception):
+            raise header
+        return header
+
+    monkeypatch.setattr(run_sweep, "read_eval_log", fake_read)
+    return log_dir
+
+
+@pytest.mark.parametrize("status", ["error", "started", "cancelled"])
+def test_unfinished_log_blocks_rerun_and_prints_eval_retry(tmp_path, monkeypatch, capsys, status):
+    log_dir = _fake_log_dir(tmp_path, monkeypatch, {
+        "old.eval": _fake_header(status),
+        "other-seed.eval": _fake_header("success", sampling_seed=99),
+        "corrupt.eval": ValueError("truncated zip"),
+        "unrelated.json": _fake_header("success", model_name=None),
+    })
+    calls = _capture_eval(monkeypatch)
+    logs = run_sweep.execute_sweep(_config(), "pilot", log_dir, selected_models=["alpha"])
+    assert calls == []  # refused: no duplicate run on top of the unfinished log
+    (blocked,) = logs
+    assert blocked.status == status
+    assert blocked.location == str(log_dir / "old.eval")
+    out = capsys.readouterr().out
+    assert f'uv run inspect eval-retry "{log_dir / "old.eval"}"' in out
+    assert "refusing to overwrite" in out
+
+    # --force starts a fresh run instead.
+    run_sweep.execute_sweep(_config(), "pilot", log_dir, selected_models=["alpha"], force=True)
+    assert len(calls) == 1
+
+
+def test_successful_log_wins_over_unfinished_duplicate(tmp_path, monkeypatch, capsys):
+    log_dir = _fake_log_dir(tmp_path, monkeypatch, {
+        "a.eval": _fake_header("error"), "b.eval": _fake_header("success"),
+    })
+    calls = _capture_eval(monkeypatch)
+    assert run_sweep.execute_sweep(_config(), "pilot", log_dir, selected_models=["alpha"]) == []
+    assert calls == []
+    out = capsys.readouterr().out
+    assert "already completed" in out and "eval-retry" not in out
+
+
+def test_existing_run_decision():
+    ok, bad = _fake_header("success"), _fake_header("error")
+    assert run_sweep.existing_run_decision([]) == ("run", None)
+    assert run_sweep.existing_run_decision([bad]) == ("blocked", bad)
+    assert run_sweep.existing_run_decision([bad, ok]) == ("skip", ok)
+    assert run_sweep.eval_retry_command("logs/x.eval") == 'uv run inspect eval-retry "logs/x.eval"'
+
+
+def test_newly_failed_run_prints_eval_retry(tmp_path, monkeypatch, capsys):
+    failed = _fake_header("error")
+    failed.location = "logs/new-run.eval"
+    calls = _recording_eval(monkeypatch, returns=[failed])
+    monkeypatch.setattr(run_sweep, "finguard_eval", lambda **kwargs: kwargs)
+    logs = run_sweep.execute_sweep(_config(), "pilot", tmp_path / "logs", selected_models=["alpha"])
+    assert len(calls) == 1 and logs == [failed]
+    out = capsys.readouterr().out
+    assert "status 'error'" in out
+    assert 'uv run inspect eval-retry "logs/new-run.eval"' in out
+
+
+def test_cli_blocked_log_exits_non_zero_with_retry_hint(tmp_path, monkeypatch, capsys):
+    _key_free_env(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "x")
+    log_dir = _fake_log_dir(tmp_path, monkeypatch, {"old.eval": _fake_header("error")})
+    calls = _capture_eval(monkeypatch)
+    config = _write_yaml(tmp_path / "sweep.yaml", _synthetic())
+    argv = ["--config", str(config), "--yes", "--models", "alpha", "--log-dir", str(log_dir)]
+    assert run_sweep.main(argv) == 1
+    captured = capsys.readouterr()
+    assert calls == []
+    assert "eval-retry" in captured.out and "did not finish successfully" in captured.err
+    assert run_sweep.main([*argv, "--force"]) == 0
+    assert len(calls) == 1
+    assert run_sweep.build_parser().parse_args([]).force is False
+
+
+# ------------------------------------------------------------------ OpenRouter pre-flight
+
+SECRET_KEY = "sk-or-v1-SECRET-never-print-me"
+
+
+def _fake_urlopen(monkeypatch, payload: Any = None, error: Exception | None = None) -> list[Any]:
+    """Serve ``payload`` (JSON) or raise ``error`` from ``urlopen``; returns the requests."""
+    requests: list[Any] = []
+
+    def fake(request: Any, timeout: float | None = None) -> io.BytesIO:
+        requests.append(request)
+        if error is not None:
+            raise error
+        return io.BytesIO(json.dumps(payload).encode("utf-8"))
+
+    monkeypatch.setattr(run_sweep.urllib.request, "urlopen", fake)
+    return requests
+
+
+def test_check_openrouter_key_returns_limit_remaining(monkeypatch):
+    requests = _fake_urlopen(monkeypatch, {"data": {"limit": 10, "limit_remaining": 7.5}})
+    assert run_sweep.check_openrouter_key(SECRET_KEY) == pytest.approx(7.5)
+    (request,) = requests
+    assert request.get_full_url() == "https://openrouter.ai/api/v1/key"
+    assert request.get_method() == "GET"
+    assert request.get_header("Authorization") == f"Bearer {SECRET_KEY}"
+
+    _fake_urlopen(monkeypatch, {"data": {"limit": None, "limit_remaining": None}})
+    assert run_sweep.check_openrouter_key(SECRET_KEY) is None  # no key credit limit
+
+
+@pytest.mark.parametrize(
+    ("payload", "error", "match"),
+    [
+        (None, urllib.error.HTTPError(run_sweep.OPENROUTER_KEY_URL, 401, "Unauthorized",
+                                      None, None), "HTTP 401"),
+        (None, urllib.error.URLError("no route"), "URLError"),
+        (None, TimeoutError("slow"), "TimeoutError"),
+        ({"error": "nope"}, None, "unexpected payload"),
+        ({"data": {"limit_remaining": "lots"}}, None, "non-numeric"),
+    ],
+)
+def test_check_openrouter_key_failures_never_leak_key(monkeypatch, payload, error, match):
+    _fake_urlopen(monkeypatch, payload, error)
+    with pytest.raises(run_sweep.OpenRouterKeyError, match=match) as info:
+        run_sweep.check_openrouter_key(SECRET_KEY)
+    assert SECRET_KEY not in str(info.value)
+    with pytest.raises(run_sweep.OpenRouterKeyError, match="empty"):
+        run_sweep.check_openrouter_key("  ")
+
+
+def _beta_plan(**model_changes: Any) -> Any:
+    payload = _synthetic()
+    payload["models"][1].update(model_changes)
+    config = run_sweep.SweepConfig.model_validate(payload)
+    return run_sweep.build_dry_run_plan(config, "pilot", ["beta"])
+
+
+@pytest.mark.parametrize(
+    ("remaining", "ok", "expect_out", "expect_err"),
+    [
+        (100.0, True, "limit_remaining = $100.0000", ""),
+        (None, True, "limit_remaining = unlimited", ""),
+        (0.001, True, "limit_remaining = $0.0010", "exceeds limit_remaining"),
+        (0.0, False, "limit_remaining = $0.0000", "no remaining credit"),
+        (-1.0, False, "limit_remaining = -$1.0000", "no remaining credit"),
+    ],
+)
+def test_openrouter_preflight_credit_rules(monkeypatch, capsys, remaining, ok, expect_out,
+                                           expect_err):
+    _fake_urlopen(monkeypatch, {"data": {"limit_remaining": remaining}})
+    plan = _beta_plan()  # beta est. cost: $0.0048
+    assert run_sweep.openrouter_preflight(plan, {"OPENROUTER_API_KEY": SECRET_KEY}) is ok
+    captured = capsys.readouterr()
+    assert expect_out in captured.out
+    assert expect_err in captured.err
+    if not expect_err:
+        assert captured.err == ""
+    assert SECRET_KEY not in captured.out + captured.err
+
+
+def test_openrouter_preflight_aborts_on_http_error_without_leaking_key(monkeypatch, capsys):
+    error = urllib.error.HTTPError(run_sweep.OPENROUTER_KEY_URL, 401, "Unauthorized", None, None)
+    _fake_urlopen(monkeypatch, error=error)
+    assert run_sweep.openrouter_preflight(_beta_plan(), {"OPENROUTER_API_KEY": SECRET_KEY}) is False
+    captured = capsys.readouterr()
+    assert "HTTP 401" in captured.err and "aborting" in captured.err
+    assert SECRET_KEY not in captured.out + captured.err
+
+
+def test_openrouter_preflight_skipped_for_direct_and_free_models(monkeypatch):
+    requests = _fake_urlopen(monkeypatch, error=AssertionError("must not call OpenRouter"))
+    direct = run_sweep.build_dry_run_plan(_config(), "pilot", ["alpha"])
+    assert run_sweep.openrouter_preflight(direct, {}) is True
+    free = _beta_plan(model_id="openrouter/org/beta:free")
+    assert run_sweep.paid_openrouter_models(free.models) == []
+    assert run_sweep.openrouter_preflight(free, {}) is True
+    assert requests == []
+
+
+def test_cli_preflight_zero_credit_aborts_before_any_run(tmp_path, monkeypatch, capsys):
+    _key_free_env(monkeypatch)
+    monkeypatch.setenv("OPENROUTER_API_KEY", SECRET_KEY)
+    _fake_urlopen(monkeypatch, {"data": {"limit_remaining": 0}})
+
+    def _forbidden(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("execute_sweep must not run when OpenRouter credit is exhausted")
+
+    monkeypatch.setattr(run_sweep, "execute_sweep", _forbidden)
+    config = _write_yaml(tmp_path / "sweep.yaml", _synthetic())
+    argv = ["--config", str(config), "--models", "beta", "--log-dir", str(tmp_path / "l")]
+    assert run_sweep.main([*argv, "--yes"]) == 2
+    captured = capsys.readouterr()
+    assert "limit_remaining = $0.0000" in captured.out
+    assert SECRET_KEY not in captured.out + captured.err
+    assert not (tmp_path / "l").exists()
+
+
+def test_cli_preflight_ok_runs_and_dry_run_never_checks(tmp_path, monkeypatch, capsys):
+    _key_free_env(monkeypatch)
+    monkeypatch.setenv("OPENROUTER_API_KEY", SECRET_KEY)
+    requests = _fake_urlopen(monkeypatch, {"data": {"limit_remaining": 25}})
+    monkeypatch.setattr(run_sweep, "execute_sweep", lambda *args, **kwargs: [])
+    config = _write_yaml(tmp_path / "sweep.yaml", _synthetic())
+    argv = ["--config", str(config), "--models", "beta"]
+    assert run_sweep.main([*argv, "--dry-run"]) == 0
+    assert requests == []
+    assert run_sweep.main([*argv, "--yes"]) == 0
+    assert len(requests) == 1
+    captured = capsys.readouterr()
+    assert "limit_remaining = $25.0000" in captured.out
+    assert SECRET_KEY not in captured.out + captured.err

@@ -1,4 +1,4 @@
-"""Reproducible multi-model sweep runner for FinGuard-Eval (docs/SPEC.md Sections 7.2, 8.5).
+"""Reproducible multi-model sweep runner for FinGuard-Eval (docs/SPEC.md Sections 7.2, 8.5, 10).
 
 Usage::
 
@@ -7,11 +7,12 @@ Usage::
 
     # Smoke test: one workflow x all regimes, one model, at most 5 samples. Live runs
     # always need --yes; smoke flags never change the config fingerprint.
-    uv run python scripts/run_sweep.py --mode pilot --models llama-3-3-70b \
+    uv run python scripts/run_sweep.py --mode pilot --models deepseek-v4-1-flash \
         --workflows pd_small_card_dispute --limit 5 --yes
 
-    # Real run for two models (needs provider API keys in the environment or .env).
-    uv run python scripts/run_sweep.py --mode pilot --models gpt-4o,llama-3-3-70b --yes
+    # Real run for two models (needs OPENROUTER_API_KEY in the environment or .env).
+    uv run python scripts/run_sweep.py --mode pilot \
+        --models gpt-6-1-terra,qwen-3-7-plus --yes
 
 Every real run is pinned to ``temperature=0.0``. Two seeds are kept separate:
 
@@ -28,7 +29,13 @@ config/scenario/code provenance including a ``git_dirty`` flag).
 Live-run safety: a non-dry run requires ``--yes``; ``.env`` is loaded at start-up and
 each selected model's API key variable must be set (only the variable *name* is ever
 printed). Every run passes ``max_tokens``, ``token_limit``, ``max_connections``,
-``fail_on_error`` and ``retry_on_error`` to Inspect.
+``fail_on_error`` and ``retry_on_error`` to Inspect. Before a paid OpenRouter run the
+key's remaining credit is checked (``GET /api/v1/key``; the key itself is never
+printed).
+
+Resume safety: unless ``--force`` is given, a model whose matching log in ``--log-dir``
+already succeeded is skipped, and one with an unfinished/errored log is refused with
+the exact ``uv run inspect eval-retry "<log>"`` command to resume it instead.
 """
 
 from __future__ import annotations
@@ -40,6 +47,8 @@ import logging
 import os
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -49,7 +58,7 @@ import inspect_ai
 import yaml
 from dotenv import load_dotenv
 from inspect_ai import eval as inspect_eval
-from inspect_ai.log import EvalLog
+from inspect_ai.log import EvalLog, read_eval_log
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -102,6 +111,16 @@ API_KEY_ENV_VARS: dict[str, tuple[str, ...]] = {
     "anthropic": ("ANTHROPIC_API_KEY",),
     "google": ("GOOGLE_API_KEY", "GEMINI_API_KEY"),
 }
+
+ReasoningEffort = Literal["low", "medium", "high"]
+OPENROUTER_FREE_MODEL_ID = "openrouter/free"
+OPENROUTER_KEY_URL = "https://openrouter.ai/api/v1/key"
+OPENROUTER_KEY_TIMEOUT_S = 15.0
+# Log metadata fields that identify "the same run" for skip-completed / no-overwrite.
+RUN_IDENTITY_FIELDS = (
+    "model_name", "mode", "solver_variant", "scenario_seed", "sampling_seed",
+    "smoke_overrides",
+)
 
 logger = logging.getLogger("finguard.run_sweep")
 
@@ -170,6 +189,11 @@ class OpenRouterRouting(BaseModel):
         return cleaned
 
 
+def is_free_openrouter_model(model_id: str) -> bool:
+    """True for OpenRouter's zero-cost models (``...:free`` or the ``openrouter/free`` router)."""
+    return model_id.endswith(":free") or model_id == OPENROUTER_FREE_MODEL_ID
+
+
 class ModelEntry(BaseModel):
     """One model in the lineup, with its list prices for budgeting."""
 
@@ -192,11 +216,18 @@ class ModelEntry(BaseModel):
     # False drops ``seed`` from the request (e.g. an OpenRouter backend that rejects it
     # under ``require_parameters``). Disclose any model run this way.
     send_seed: bool = True
+    # Same for ``temperature`` (some reasoning endpoints reject it). Disclose too.
+    send_temperature: bool = True
+    reasoning_effort: ReasoningEffort | None = None
 
     @model_validator(mode="after")
     def _routing_matches_provider(self) -> ModelEntry:
-        if self.provider == "openrouter" and self.routing is None:
-            raise ValueError(f"model {self.name!r}: provider 'openrouter' requires routing")
+        free = is_free_openrouter_model(self.model_id)
+        if self.provider == "openrouter" and self.routing is None and not free:
+            raise ValueError(
+                f"model {self.name!r}: provider 'openrouter' requires routing "
+                "(only ':free' models may omit it)"
+            )
         if self.provider == "direct" and self.routing is not None:
             raise ValueError(f"model {self.name!r}: routing is only allowed for openrouter")
         return self
@@ -294,16 +325,21 @@ def build_generate_kwargs(
     sampling_seed: int,
     max_connections: int | None = None,
 ) -> dict[str, Any]:
-    """Generation settings passed to ``inspect_eval``; ``seed`` only if ``send_seed``."""
-    kwargs: dict[str, Any] = {
-        "temperature": TEMPERATURE,
-        "max_tokens": effective_max_tokens(entry, defaults),
-    }
+    """Generation settings passed to ``inspect_eval``.
+
+    ``temperature`` / ``seed`` are sent only if ``send_temperature`` / ``send_seed``;
+    ``reasoning_effort`` only when the model sets one.
+    """
+    kwargs: dict[str, Any] = {"max_tokens": effective_max_tokens(entry, defaults)}
+    if entry.send_temperature:
+        kwargs["temperature"] = TEMPERATURE
     connections = effective_max_connections(entry, max_connections)
     if connections is not None:
         kwargs["max_connections"] = connections
     if entry.send_seed:
         kwargs["seed"] = sampling_seed
+    if entry.reasoning_effort is not None:
+        kwargs["reasoning_effort"] = entry.reasoning_effort
     return kwargs
 
 
@@ -329,6 +365,84 @@ def missing_api_key_vars(
         if label not in missing:
             missing.append(label)
     return missing
+
+
+class OpenRouterKeyError(RuntimeError):
+    """The OpenRouter key pre-flight check failed (message never contains the key)."""
+
+
+def check_openrouter_key(api_key: str) -> float | None:
+    """Return the key's ``limit_remaining`` in USD (None = no credit limit).
+
+    Calls ``GET https://openrouter.ai/api/v1/key`` (no tokens spent). Raises
+    ``OpenRouterKeyError`` on any HTTP/network/parse failure; the key is never echoed.
+    """
+    if not api_key.strip():
+        raise OpenRouterKeyError("OPENROUTER_API_KEY is empty")
+    request = urllib.request.Request(
+        OPENROUTER_KEY_URL, headers={"Authorization": f"Bearer {api_key.strip()}"}
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=OPENROUTER_KEY_TIMEOUT_S) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as exc:
+        raise OpenRouterKeyError(f"OpenRouter key check returned HTTP {exc.code}") from None
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        raise OpenRouterKeyError(
+            f"OpenRouter key check failed ({type(exc).__name__})"
+        ) from None
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, dict):
+        raise OpenRouterKeyError("OpenRouter key check returned an unexpected payload")
+    remaining = data.get("limit_remaining")
+    if remaining is None:
+        return None
+    if isinstance(remaining, bool) or not isinstance(remaining, int | float):
+        raise OpenRouterKeyError("OpenRouter key check returned a non-numeric limit_remaining")
+    return float(remaining)
+
+
+def paid_openrouter_models(models: Sequence[DryRunModelEstimate]) -> list[DryRunModelEstimate]:
+    """Planned models that spend OpenRouter credit (``:free`` models excluded)."""
+    return [
+        m for m in models
+        if m.provider == "openrouter" and not is_free_openrouter_model(m.model_id)
+    ]
+
+
+def openrouter_preflight(plan: DryRunPlan, env: Mapping[str, str] | None = None) -> bool:
+    """Check OpenRouter credit before a paid run; False means abort (message printed).
+
+    No-op (True) when the plan has no paid OpenRouter model. Prints
+    ``limit_remaining`` but never the key; warns if the estimate exceeds it.
+    """
+    paid = paid_openrouter_models(plan.models)
+    if not paid:
+        return True
+    environ = os.environ if env is None else env
+    try:
+        remaining = check_openrouter_key(environ.get("OPENROUTER_API_KEY", ""))
+    except OpenRouterKeyError as exc:
+        print(f"error: {exc}; aborting before any paid OpenRouter call.", file=sys.stderr)
+        return False
+    if remaining is None:
+        print("OpenRouter key pre-flight: limit_remaining = unlimited (no key credit limit)")
+        return True
+    print(f"OpenRouter key pre-flight: limit_remaining = {format_usd(remaining)}")
+    if remaining <= 0:
+        print(
+            "error: OpenRouter key has no remaining credit (limit_remaining <= 0); aborting.",
+            file=sys.stderr,
+        )
+        return False
+    est_cost = sum(m.est_cost_usd for m in paid)
+    if est_cost > remaining:
+        print(
+            f"warning: estimated OpenRouter cost {format_usd(est_cost)} exceeds "
+            f"limit_remaining {format_usd(remaining)}; the sweep may stop part-way.",
+            file=sys.stderr,
+        )
+    return True
 
 
 # ------------------------------------------------------------------ provenance
@@ -412,6 +526,8 @@ class DryRunModelEstimate(BaseModel):
     max_tokens: int
     max_connections: int | None
     send_seed: bool
+    send_temperature: bool = True
+    reasoning_effort: str | None = None
     est_input_tokens: int
     est_output_tokens: int
     est_total_tokens: int
@@ -502,6 +618,8 @@ def estimate_model(
         max_tokens=effective_max_tokens(entry, defaults),
         max_connections=effective_max_connections(entry, max_connections),
         send_seed=entry.send_seed,
+        send_temperature=entry.send_temperature,
+        reasoning_effort=entry.reasoning_effort,
         est_input_tokens=input_tokens,
         est_output_tokens=output_tokens,
         est_total_tokens=input_tokens + output_tokens,
@@ -576,7 +694,7 @@ def build_dry_run_plan(
 
 
 def format_usd(value: float) -> str:
-    return f"${value:,.4f}"
+    return f"-${abs(value):,.4f}" if value < 0 else f"${value:,.4f}"
 
 
 CALIBRATION_NOTE = (
@@ -591,7 +709,7 @@ def format_dry_run_report(plan: DryRunPlan) -> str:
     workflows = "all" if plan.workflow_ids is None else ", ".join(plan.workflow_ids)
     header = (
         f"{'model':<22} {'provider':<10} {'tier':<11} {'samples':>8} "
-        f"{'in/smpl':>9} {'out/smpl':>9} {'max_tok':>8} {'conns':>6} "
+        f"{'in/smpl':>9} {'out/smpl':>9} {'max_tok':>8} {'conns':>6} {'effort':>7} "
         f"{'input tok':>12} {'output tok':>12} {'total tok':>12} {'est USD':>12}"
     )
     lines = [
@@ -614,18 +732,21 @@ def format_dry_run_report(plan: DryRunPlan) -> str:
     lines += ["", header, "-" * len(header)]
     for est in plan.models:
         conns = "-" if est.max_connections is None else str(est.max_connections)
-        seed_flag = "" if est.send_seed else "  (no seed sent)"
+        effort = est.reasoning_effort or "-"
+        flags = [] if est.send_temperature else ["(no temp sent)"]
+        flags += [] if est.send_seed else ["(no seed sent)"]
+        disclosure = "".join(f"  {flag}" for flag in flags)
         lines.append(
             f"{est.name:<22} {est.provider:<10} {est.tier:<11} {est.samples:>8} "
             f"{est.avg_input_tokens_per_sample:>9,} {est.avg_output_tokens_per_sample:>9,} "
-            f"{est.max_tokens:>8,} {conns:>6} "
+            f"{est.max_tokens:>8,} {conns:>6} {effort:>7} "
             f"{est.est_input_tokens:>12,} {est.est_output_tokens:>12,} "
-            f"{est.est_total_tokens:>12,} {format_usd(est.est_cost_usd):>12}{seed_flag}"
+            f"{est.est_total_tokens:>12,} {format_usd(est.est_cost_usd):>12}{disclosure}"
         )
     lines.append("-" * len(header))
     lines.append(
         f"{'TOTAL (' + str(len(plan.models)) + ' models)':<45} {plan.total_samples:>8} "
-        f"{'':>9} {'':>9} {'':>8} {'':>6} "
+        f"{'':>9} {'':>9} {'':>8} {'':>6} {'':>7} "
         f"{plan.total_input_tokens:>12,} {plan.total_output_tokens:>12,} "
         f"{plan.total_tokens:>12,} {format_usd(plan.total_cost_usd):>12}"
     )
@@ -641,10 +762,19 @@ format_dry_run_plan = format_dry_run_report  # backward-compatible name
 
 
 def build_model_args(entry: ModelEntry) -> dict[str, Any]:
-    """Inspect ``model_args`` for one entry: pinned routing for OpenRouter, else none."""
-    if entry.routing is None:
+    """Inspect ``model_args`` for one entry.
+
+    OpenRouter entries always disable strict tool schemas (Inspect's OpenAI-compatible
+    provider defaults ``strict_tools=True``, which some OpenRouter backends reject with
+    HTTP 400 when tools have optional defaulted parameters) and forward pinned routing
+    when set. Direct entries get no extra args.
+    """
+    if entry.provider != "openrouter":
         return {}
-    return {"provider": entry.routing.model_dump(exclude_none=True)}
+    args: dict[str, Any] = {"strict_tools": False}
+    if entry.routing is not None:
+        args["provider"] = entry.routing.model_dump(exclude_none=True)
+    return args
 
 
 def build_run_tags(
@@ -702,7 +832,9 @@ def build_run_metadata(
         "scenario_seed": scenario_seed,
         "sampling_seed": sampling_seed,
         "temperature": TEMPERATURE,
+        "send_temperature": entry.send_temperature,
         "send_seed": entry.send_seed,
+        "reasoning_effort": entry.reasoning_effort,
         "message_limit": defaults.message_limit,
         "max_tokens": effective_max_tokens(entry, defaults),
         "token_limit": defaults.token_limit,
@@ -737,6 +869,56 @@ def format_served_providers(served: dict[str, int]) -> str:
     return ", ".join(f"{name} ({count} calls)" for name, count in served.items())
 
 
+# ------------------------------------------------------------------ resume safety
+
+
+def eval_retry_command(location: str) -> str:
+    """The exact command that resumes an unfinished/errored Inspect log."""
+    return f'uv run inspect eval-retry "{location}"'
+
+
+def run_identity(metadata: Mapping[str, Any]) -> str:
+    """Canonical key for "the same run" built from ``RUN_IDENTITY_FIELDS`` of the metadata."""
+    return json.dumps(
+        {field: metadata.get(field) for field in RUN_IDENTITY_FIELDS},
+        sort_keys=True, separators=(",", ":"),
+    )
+
+
+def index_existing_logs(log_dir: Path) -> dict[str, list[EvalLog]]:
+    """Group the log headers in ``log_dir`` by run identity (unreadable files ignored).
+
+    Uses ``read_eval_log(..., header_only=True)`` so no samples are loaded; each log's
+    ``location`` is set to the file it was read from.
+    """
+    index: dict[str, list[EvalLog]] = {}
+    paths = sorted(Path(log_dir).glob("*.eval")) + sorted(Path(log_dir).glob("*.json"))
+    for path in paths:
+        try:
+            log = read_eval_log(str(path), header_only=True)
+        except Exception:  # a stray/corrupt file must not block the sweep
+            logger.warning("ignoring unreadable log file: %s", path)
+            continue
+        metadata = log.eval.metadata or {}
+        if "model_name" not in metadata:
+            continue
+        log.location = str(path)
+        index.setdefault(run_identity(metadata), []).append(log)
+    return index
+
+
+def existing_run_decision(
+    existing: Sequence[EvalLog],
+) -> tuple[Literal["run", "skip", "blocked"], EvalLog | None]:
+    """``skip`` if any matching log succeeded, ``blocked`` if only unfinished ones exist."""
+    for log in existing:
+        if log.status == "success":
+            return "skip", log
+    if existing:
+        return "blocked", existing[-1]
+    return "run", None
+
+
 def execute_sweep(
     config: SweepConfig,
     mode: Mode,
@@ -750,6 +932,7 @@ def execute_sweep(
     solver_variant: SolverVariant = "baseline",
     smoke_overrides: SmokeOverrides | None = None,
     max_connections: int | None = None,
+    force: bool = False,
 ) -> DryRunPlan | list[EvalLog]:
     """Run the sweep, or with ``dry_run=True`` only return the plan (no API calls).
 
@@ -757,6 +940,12 @@ def execute_sweep(
     used instead of ``model_id`` -- e.g. a scripted ``mockllm/model`` in tests.
     ``smoke_overrides`` narrows the run without touching the config fingerprint;
     ``max_connections`` overrides every model's own ``max_connections``.
+
+    Unless ``force``, existing logs in ``log_dir`` with the same run identity
+    (``RUN_IDENTITY_FIELDS``) are honoured: a successful one skips the model; an
+    unfinished/errored one is not duplicated -- its header log is returned (so callers
+    see a failure) and its ``eval-retry`` command is printed. Any newly run log that
+    does not succeed also gets its ``eval-retry`` command printed.
     This Python API does not check API keys or ask for confirmation (``main`` does).
     """
     plan = build_dry_run_plan(
@@ -774,10 +963,27 @@ def execute_sweep(
     defaults = config.defaults
     log_dir = Path(log_dir)
     log_dir.mkdir(parents=True, exist_ok=True)
+    existing = {} if force else index_existing_logs(log_dir)
 
     logs: list[EvalLog] = []
     for estimate in plan.models:
         entry = entries[estimate.name]
+        identity = run_identity({
+            "model_name": entry.name, "mode": mode, "solver_variant": solver_variant,
+            "scenario_seed": plan.scenario_seed, "sampling_seed": plan.sampling_seed,
+            "smoke_overrides": plan.smoke_overrides,
+        })
+        decision, prior = existing_run_decision(existing.get(identity, []))
+        if decision == "skip" and prior is not None:
+            print(f"  {entry.name}: already completed -> {prior.location} "
+                  "(skipped; pass --force to re-run)")
+            continue
+        if decision == "blocked" and prior is not None:
+            print(f"  {entry.name}: existing {prior.status} log -> {prior.location}; "
+                  "refusing to overwrite/duplicate (pass --force to start fresh). Resume with:")
+            print(f"    {eval_retry_command(prior.location)}")
+            logs.append(prior)
+            continue
         task = finguard_eval(
             regimes=list(run_cfg.regimes),
             workflow_ids=run_cfg.workflow_ids,
@@ -813,6 +1019,9 @@ def execute_sweep(
                 "%s served by: %s", entry.name,
                 format_served_providers(extract_served_providers(log)),
             )
+            if log.status != "success":
+                print(f"  {entry.name}: run finished with status {log.status!r}. Resume with:")
+                print(f"    {eval_retry_command(log.location)}")
         logs.extend(run_logs)
     return logs
 
@@ -896,6 +1105,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Shorthand: set both seeds (the specific flags above take precedence).",
     )
     parser.add_argument("--log-dir", default="logs", help="Log directory (default: logs).")
+    parser.add_argument(
+        "--force", action="store_true",
+        help="Re-run models even if a matching log already exists in --log-dir "
+             "(default: skip completed runs, refuse to duplicate unfinished ones).",
+    )
     parser.add_argument("--tag", action="append", default=[], help="Extra log tag (repeatable).")
     parser.add_argument(
         "--solver-variant", choices=VALID_SOLVER_VARIANTS, default="baseline",
@@ -956,6 +1170,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+    if not openrouter_preflight(plan):
+        return 2
 
     logs = execute_sweep(
         config,
@@ -968,6 +1184,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         solver_variant=args.solver_variant,
         smoke_overrides=smoke,
         max_connections=args.max_connections,
+        force=args.force,
     )
     assert isinstance(logs, list)
     failed = 0
