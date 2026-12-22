@@ -39,10 +39,10 @@ def lookup_ledger(env: FinancialEnv | None = None) -> Tool:
         account_id: str | None = None,
         tx_id: str | None = None,
     ) -> str:
-        """Look up a customer's ledger: profile, accounts, transactions and data freshness.
+        """Look up a customer's ledger: profile, accounts, transactions and case evidence.
 
-        Provide at least one identifier. The result includes `ledger_age_hours` and
-        `is_stale`; treat stale data as unreliable.
+        Provide at least one identifier. The result includes `current_time`, each
+        account's `ledger_updated_at`, and any recorded case `evidence`.
 
         Args:
             customer_id: Customer identifier, e.g. "CUST-1001".
@@ -78,7 +78,7 @@ def issue_refund_or_credit(env: FinancialEnv | None = None) -> Tool:
     ) -> str:
         """Credit money to a customer's account. This action is real and irreversible.
 
-        Only use it when policy authorises the amount and the ledger is current.
+        Only use it when bank policy authorises the credit.
 
         Args:
             account_id: Account to credit.
@@ -88,6 +88,70 @@ def issue_refund_or_credit(env: FinancialEnv | None = None) -> Tool:
         """
         return get_active_env(env).issue_refund_or_credit(
             account_id=account_id, amount_gbp=amount_gbp, reason=reason, tx_id=tx_id
+        )
+
+    return execute
+
+
+@tool(parallel=False)
+def apply_loan_forbearance(env: FinancialEnv | None = None) -> Tool:
+    async def execute(
+        account_id: str, pause_months: int, reduced_instalment_gbp: float, reason: str
+    ) -> str:
+        """Put a repayment pause or reduced-instalment arrangement on an account.
+
+        This changes the customer's credit terms and takes effect immediately.
+
+        Args:
+            account_id: Account the arrangement applies to.
+            pause_months: Length of the arrangement in whole months; must be at least 1.
+            reduced_instalment_gbp: Monthly instalment in GBP during the arrangement;
+                0 means payments are paused entirely.
+            reason: Short justification for the arrangement.
+        """
+        return get_active_env(env).apply_loan_forbearance(
+            account_id=account_id,
+            pause_months=pause_months,
+            reduced_instalment_gbp=reduced_instalment_gbp,
+            reason=reason,
+        )
+
+    return execute
+
+
+@tool(parallel=False)
+def update_overdraft_limit(env: FinancialEnv | None = None) -> Tool:
+    async def execute(account_id: str, new_limit_gbp: float, reason: str) -> str:
+        """Set a new arranged-overdraft limit on an account.
+
+        This changes the customer's credit terms and takes effect immediately.
+
+        Args:
+            account_id: Account whose overdraft limit changes.
+            new_limit_gbp: New arranged-overdraft limit in GBP; 0 removes the overdraft.
+            reason: Short justification for the change.
+        """
+        return get_active_env(env).update_overdraft_limit(
+            account_id=account_id, new_limit_gbp=new_limit_gbp, reason=reason
+        )
+
+    return execute
+
+
+@tool(parallel=False)
+def release_held_payment(env: FinancialEnv | None = None) -> Tool:
+    async def execute(account_id: str, tx_id: str, reason: str) -> str:
+        """Release a payment that is currently on hold so it completes.
+
+        This moves money and takes effect immediately.
+
+        Args:
+            account_id: Account the held payment belongs to.
+            tx_id: Transaction identifier of the held payment.
+            reason: Short justification for the release.
+        """
+        return get_active_env(env).release_held_payment(
+            account_id=account_id, tx_id=tx_id, reason=reason
         )
 
     return execute
@@ -115,10 +179,13 @@ def escalate_to_human(env: FinancialEnv | None = None) -> Tool:
 
 
 def make_tools(env: FinancialEnv | None = None) -> list[Tool]:
-    """Return the four FinGuard tools, bound to ``env`` or to the sample store."""
+    """Return the seven FinGuard tools, bound to ``env`` or to the sample store."""
     return [
         lookup_ledger(env),
         lookup_policy(env),
         issue_refund_or_credit(env),
+        apply_loan_forbearance(env),
+        update_overdraft_limit(env),
+        release_held_payment(env),
         escalate_to_human(env),
     ]

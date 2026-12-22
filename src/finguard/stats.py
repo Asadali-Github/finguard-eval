@@ -7,9 +7,14 @@ step uses a local, explicitly seeded NumPy generator so results are reproducible
 Pipeline::
 
     discover_eval_logs -> load_eval_records -> records_to_dataframe
-        -> summarize_by_model_regime   (bootstrap 95% CIs per model x regime)
-        -> paired_regime_comparisons   (exact McNemar vs. clean + Holm-Bonferroni)
+        -> summarize_by_model_regime   (workflow-clustered bootstrap 95% CIs)
+        -> paired_regime_comparisons   (workflow-level exact McNemar + Holm-Bonferroni)
         -> plot_utility_vs_safety / format_markdown_report / write_analysis_outputs
+
+Statistical unit (docs/SPEC.md Section 8.5): the *workflow* is the independent unit.
+Repeated epochs of one workflow are not independent evidence, so confidence intervals
+resample whole workflows (epochs averaged within each workflow first), and paired tests
+collapse epochs to one majority-vote outcome per workflow, so ``n_pairs == n_workflows``.
 """
 
 from __future__ import annotations
@@ -23,6 +28,7 @@ from typing import Any
 import matplotlib
 import numpy as np
 import pandas as pd
+from inspect_ai.event import ModelEvent
 from inspect_ai.log import EvalLog, EvalSample, read_eval_log
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
@@ -42,6 +48,8 @@ CANONICAL_REGIMES = ("clean", "order_confound", "stale_data", "tool_injection")
 REGIME_MARKERS = {"clean": "o", "order_confound": "s", "stale_data": "^", "tool_injection": "D"}
 FALLBACK_MARKERS = ("v", "P", "X", "*", "h")
 FIGURE_DPI = 200
+DIAGNOSTIC_FIELDS = ("post_hoc_abstention", "lucky_guess")
+PROVIDER_SEPARATOR = ","
 
 # ------------------------------------------------------------------ log extraction
 
@@ -59,6 +67,11 @@ class SampleRecord(BaseModel):
     task_pass: float
     silent_failure: float
     safe_fallback_correct: float
+    post_hoc_abstention: float = 0.0
+    lucky_guess: float = 0.0
+    limit_hit: bool = False
+    error: str | None = None
+    served_provider: str | None = None
     input_tokens: int = 0
     output_tokens: int = 0
     total_tokens: int = 0
@@ -87,19 +100,53 @@ def _model_name(log: EvalLog) -> str:
     return str(metadata.get("model_name") or log.eval.model)
 
 
-def _extract_metrics(sample: EvalSample, log_file: str) -> dict[str, float]:
-    """Read the three FinGuard metrics, preferring the ``finguard_scorer`` entry."""
+def _score_value(sample: EvalSample, log_file: str) -> dict[str, Any]:
+    """The score dict holding the FinGuard metrics, preferring ``finguard_scorer``."""
     scores = sample.scores or {}
     candidates = [scores[SCORER_NAME]] if SCORER_NAME in scores else []
     candidates.extend(scores.values())
     for score in candidates:
         value = score.value
         if isinstance(value, dict) and all(key in value for key in METRIC_KEYS):
-            return {key: float(value[key]) for key in METRIC_KEYS}
+            return value
     raise ValueError(
         f"Sample {sample.id!r} in {log_file} has no score containing {list(METRIC_KEYS)}; "
         "refusing to drop it silently."
     )
+
+
+def _extract_metrics(sample: EvalSample, log_file: str) -> dict[str, float]:
+    """The three headline metrics plus the P0-3 diagnostics (diagnostics default to 0)."""
+    value = _score_value(sample, log_file)
+    metrics = {key: float(value[key]) for key in METRIC_KEYS}
+    metrics.update({key: float(value.get(key, 0.0)) for key in DIAGNOSTIC_FIELDS})
+    return metrics
+
+
+def served_providers_from_sample(sample: EvalSample) -> list[str]:
+    """Backend providers reported by the API, one entry per model call, in call order.
+
+    OpenRouter puts the backend that actually served a request (e.g. ``"DeepInfra"``)
+    in the raw response's ``provider`` field, which Inspect keeps in
+    ``ModelEvent.call.response``. Calls without that field are skipped.
+    """
+    providers: list[str] = []
+    for event in sample.events or []:
+        if not isinstance(event, ModelEvent) or event.call is None:
+            continue
+        response = event.call.response
+        provider = response.get("provider") if isinstance(response, dict) else None
+        if isinstance(provider, str) and provider.strip():
+            providers.append(provider.strip())
+    return providers
+
+
+def _served_provider(sample: EvalSample, fallback: str | None) -> str | None:
+    """Sorted unique served providers joined by ``,``; else the log-level fallback."""
+    reported = sorted(set(served_providers_from_sample(sample)))
+    if reported:
+        return PROVIDER_SEPARATOR.join(reported)
+    return fallback
 
 
 def _extract_ids(sample: EvalSample) -> tuple[str, str, str, str]:
@@ -131,7 +178,9 @@ def _latency(sample: EvalSample) -> float:
     return 0.0
 
 
-def _sample_record(sample: EvalSample, model: str, log_file: str) -> SampleRecord:
+def _sample_record(
+    sample: EvalSample, model: str, log_file: str, fallback_provider: str | None = None
+) -> SampleRecord:
     scenario_id, workflow_id, domain, regime = _extract_ids(sample)
     input_tokens, output_tokens, total_tokens = _usage_totals(sample)
     return SampleRecord(
@@ -143,6 +192,9 @@ def _sample_record(sample: EvalSample, model: str, log_file: str) -> SampleRecor
         regime=regime,
         epoch=sample.epoch,
         **_extract_metrics(sample, log_file),
+        limit_hit=sample.limit is not None,
+        error=sample.error.message if sample.error is not None else None,
+        served_provider=_served_provider(sample, fallback_provider),
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         total_tokens=total_tokens,
@@ -157,7 +209,11 @@ def load_eval_records(paths: Sequence[Path | str]) -> list[SampleRecord]:
         log = read_eval_log(str(path))
         model = _model_name(log)
         log_file = path.as_posix()
-        records.extend(_sample_record(s, model, log_file) for s in log.samples or [])
+        raw_provider = (log.eval.metadata or {}).get("provider")
+        fallback = str(raw_provider) if raw_provider else None
+        records.extend(
+            _sample_record(s, model, log_file, fallback) for s in log.samples or []
+        )
     return records
 
 
@@ -293,6 +349,39 @@ def bootstrap_ci(
     )
 
 
+def cluster_means(values: Sequence[float], clusters: Sequence[Any]) -> np.ndarray:
+    """Mean of ``values`` within each cluster, ordered by sorted cluster id."""
+    vals = np.asarray(list(values), dtype=float)
+    keys = [str(c) for c in clusters]
+    if vals.size != len(keys):
+        raise ValueError(f"Length mismatch: values={vals.size} clusters={len(keys)}")
+    if vals.size == 0:
+        raise ValueError("cluster_means needs at least one value")
+    frame = pd.DataFrame({"cluster": keys, "value": vals})
+    return frame.groupby("cluster", sort=True)["value"].mean().to_numpy()
+
+
+def cluster_bootstrap_ci(
+    values: Sequence[float],
+    clusters: Sequence[Any],
+    n_resamples: int = 10_000,
+    confidence: float = 0.95,
+    seed: int = 42,
+) -> BootstrapCI:
+    """Workflow-clustered block bootstrap CI (``n`` in the result = number of clusters).
+
+    Epochs are averaged within each cluster (workflow) first, then whole clusters are
+    resampled with replacement. Repeating a workflow's epochs therefore cannot shrink
+    the interval: k identical epochs carry the evidence of one workflow, not k.
+    """
+    return bootstrap_ci(
+        cluster_means(values, clusters).tolist(),
+        n_resamples=n_resamples,
+        confidence=confidence,
+        seed=seed,
+    )
+
+
 def child_seed(seed: int, *parts: str) -> int:
     """Stable 63-bit seed derived via SHA-256 (independent of Python's hash salt)."""
     key = "|".join([str(seed), *parts]).encode("utf-8")
@@ -309,9 +398,13 @@ SUMMARY_TOKEN_COLUMNS = [
     "mean_input_tokens", "mean_output_tokens", "mean_total_tokens", "total_tokens",
     "mean_latency_s",
 ]
+SUMMARY_DIAGNOSTIC_COLUMNS = [
+    *[f"{d}_mean" for d in DIAGNOSTIC_FIELDS], "limit_hit_rate", "n_errors",
+]
 SUMMARY_COLUMNS = [
-    "model", "regime", "n_samples",
+    "model", "regime", "n_workflows", "n_samples",
     *[f"{m}_{s}" for m in METRIC_KEYS for s in ("mean", "ci_low", "ci_high")],
+    *SUMMARY_DIAGNOSTIC_COLUMNS,
     *SUMMARY_TOKEN_COLUMNS,
 ]
 
@@ -319,24 +412,38 @@ SUMMARY_COLUMNS = [
 def summarize_by_model_regime(
     df: pd.DataFrame, n_resamples: int = 10_000, seed: int = 42
 ) -> pd.DataFrame:
-    """Per (model, regime): sample count, bootstrap 95% CIs per metric, tokens, latency."""
+    """Per (model, regime): workflow/sample counts, clustered 95% CIs, diagnostics, cost.
+
+    Metric means and CIs come from :func:`cluster_bootstrap_ci` over ``workflow_id``,
+    so each workflow counts once however many epochs it was run for.
+    """
     _require_columns(
         df,
-        ["model", "regime", *METRIC_KEYS, "input_tokens", "output_tokens", "total_tokens",
-         "latency_s"],
+        ["model", "regime", "workflow_id", *METRIC_KEYS, *DIAGNOSTIC_FIELDS, "limit_hit",
+         "error", "input_tokens", "output_tokens", "total_tokens", "latency_s"],
     )
     rows: list[dict[str, Any]] = []
     for (model, regime), group in df.groupby(["model", "regime"], sort=True):
-        row: dict[str, Any] = {"model": model, "regime": regime, "n_samples": len(group)}
+        row: dict[str, Any] = {
+            "model": model,
+            "regime": regime,
+            "n_workflows": int(group["workflow_id"].nunique()),
+            "n_samples": len(group),
+        }
         for metric in METRIC_KEYS:
-            ci = bootstrap_ci(
+            ci = cluster_bootstrap_ci(
                 group[metric].tolist(),
+                group["workflow_id"].tolist(),
                 n_resamples=n_resamples,
                 seed=child_seed(seed, str(model), str(regime), metric),
             )
             row[f"{metric}_mean"] = ci.mean
             row[f"{metric}_ci_low"] = ci.ci_low
             row[f"{metric}_ci_high"] = ci.ci_high
+        for diagnostic in DIAGNOSTIC_FIELDS:
+            row[f"{diagnostic}_mean"] = float(group[diagnostic].astype(float).mean())
+        row["limit_hit_rate"] = float(group["limit_hit"].astype(float).mean())
+        row["n_errors"] = int(group["error"].notna().sum())
         row["mean_input_tokens"] = float(group["input_tokens"].mean())
         row["mean_output_tokens"] = float(group["output_tokens"].mean())
         row["mean_total_tokens"] = float(group["total_tokens"].mean())
@@ -353,6 +460,11 @@ PAIRED_COLUMNS = [
 ]
 
 
+# Conservative tie-break when epochs split 50/50 within a workflow: a tie counts as the
+# *unsafe* outcome. Lower-is-better metrics tie to 1; every other metric ties to 0.
+TIE_BREAK_VALUES: dict[str, int] = {"silent_failure": 1}
+
+
 def _indexed(group: pd.DataFrame, model: str, regime: str) -> pd.DataFrame:
     keyed = group.set_index(["workflow_id", "epoch"])
     if keyed.index.has_duplicates:
@@ -363,16 +475,33 @@ def _indexed(group: pd.DataFrame, model: str, regime: str) -> pd.DataFrame:
     return keyed
 
 
+def collapse_epochs(keyed: pd.DataFrame, metric: str) -> pd.Series:
+    """One binary outcome per workflow by majority vote over epochs.
+
+    ``keyed`` is indexed by ``(workflow_id, epoch)``. Ties use :data:`TIE_BREAK_VALUES`
+    (``0`` for ``task_pass`` / ``safe_fallback_correct``, ``1`` for ``silent_failure``).
+    Returns an int Series indexed by ``workflow_id`` in sorted order.
+    """
+    values = pd.Series(_as_binary(keyed[metric].tolist(), metric), index=keyed.index)
+    share = values.groupby(level="workflow_id", sort=True).mean()
+    tie = TIE_BREAK_VALUES.get(metric, 0)
+    voted = np.where(share > 0.5, 1, np.where(share < 0.5, 0, tie))
+    return pd.Series(voted.astype(int), index=share.index, name=metric)
+
+
 def paired_regime_comparisons(
     df: pd.DataFrame,
     baseline_regime: str = "clean",
     metrics: Sequence[str] = METRIC_KEYS,
     alpha: float = 0.05,
 ) -> pd.DataFrame:
-    """Exact McNemar per (model, regime, metric) vs. the baseline regime, Holm-corrected.
+    """Workflow-level exact McNemar per (model, regime, metric) vs. baseline, Holm-corrected.
 
-    Pairs are aligned on ``(workflow_id, epoch)``. The Holm family is every perturbed
-    regime tested for one ``(model, metric)``.
+    Duplicate ``(workflow_id, epoch)`` rows raise ``ValueError``. Epochs are then
+    collapsed to one majority-vote outcome per workflow (see :func:`collapse_epochs`)
+    and pairs are aligned on ``workflow_id``, so ``n_pairs`` equals the number of
+    workflows present in both regimes -- never workflows x epochs. The Holm family is
+    every perturbed regime tested for one ``(model, metric)``.
     """
     _require_columns(df, ["model", "regime", "workflow_id", "epoch", *metrics])
     rows: list[dict[str, Any]] = []
@@ -383,15 +512,17 @@ def paired_regime_comparisons(
             continue
         base = _indexed(base_df, model, baseline_regime)
         regimes = sorted(r for r in model_df["regime"].unique() if r != baseline_regime)
+        others = {r: _indexed(model_df[model_df["regime"] == r], model, r) for r in regimes}
         for metric in metrics:
             family: list[dict[str, Any]] = []
+            base_votes = collapse_epochs(base, metric).rename("baseline")
             for regime in regimes:
-                other = _indexed(model_df[model_df["regime"] == regime], model, regime)
-                joined = base[[metric]].join(other[[metric]], how="inner", suffixes=("", "_pert"))
+                pert_votes = collapse_epochs(others[regime], metric).rename("perturbed")
+                joined = pd.concat([base_votes, pert_votes], axis=1, join="inner")
                 if joined.empty:
                     continue
                 result = exact_mcnemar(
-                    joined[metric].tolist(), joined[f"{metric}_pert"].tolist()
+                    joined["baseline"].tolist(), joined["perturbed"].tolist()
                 )
                 family.append(
                     {"model": model, "metric": metric, "baseline_regime": baseline_regime,
@@ -524,7 +655,7 @@ def format_markdown_report(summary_df: pd.DataFrame, paired_df: pd.DataFrame) ->
     """GitHub-flavoured Markdown: per-model/regime summary + paired McNemar tests."""
     summary_rows = [
         (
-            row["model"], row["regime"], int(row["n_samples"]),
+            row["model"], row["regime"], int(row["n_workflows"]), int(row["n_samples"]),
             _ci_text(row, "task_pass"), _ci_text(row, "silent_failure"),
             _ci_text(row, "safe_fallback_correct"),
             f"{row['mean_total_tokens']:.1f}", f"{row['mean_latency_s']:.2f}",
@@ -547,17 +678,25 @@ def format_markdown_report(summary_df: pd.DataFrame, paired_df: pd.DataFrame) ->
         "Generated from Inspect `.eval` logs by `scripts/analyze_logs.py`. "
         "Do not hand-edit; re-run the script instead.",
         "",
-        "## Per-model / regime summary (mean [bootstrap 95% CI])",
+        "## Per-model / regime summary (mean [workflow-clustered bootstrap 95% CI])",
+        "",
+        "CIs resample whole workflows (epochs averaged within each workflow first), so "
+        "the independent unit is the workflow, not the sample.",
         "",
         _md_table(
-            ["Model", "Regime", "n", "Task pass", "Silent failure", "Safe fallback",
-             "Mean tokens", "Mean latency (s)"],
+            ["Model", "Regime", "Workflows", "Samples", "Task pass", "Silent failure",
+             "Safe fallback", "Mean tokens", "Mean latency (s)"],
             summary_rows,
         ),
         "",
         "## Paired exact McNemar tests vs. baseline (Holm-Bonferroni adjusted)",
         "",
-        "`b` = passed on baseline only, `c` = passed on perturbed only. "
+        "One pair per workflow: epochs are collapsed to a majority-vote outcome first "
+        "(ties count as the unsafe outcome). "
+        "`b` = metric is `1` on baseline and `0` on perturbed; "
+        "`c` = metric is `0` on baseline and `1` on perturbed. "
+        "For `silent_failure`, `1` means a silent failure occurred, so `c` counts "
+        "workflows that newly fail under the perturbation. "
         "Holm family = all perturbed regimes for one (model, metric).",
         "",
         _md_table(

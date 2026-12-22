@@ -1,13 +1,23 @@
-# FinGuard-Eval multi-model sweep lineup (docs/SPEC.md Section 7.1).
+# FinGuard-Eval multi-model sweep lineup (docs/SPEC.md Sections 7.1 and 8.5).
 #
 # Prices are USD per 1M tokens, taken from public list prices as a planning snapshot.
 # They only feed the --dry-run budget estimate; re-check them before a paid sweep.
 # Temperature is pinned to 0.0 and the runner refuses any other value.
+#
+# Seeds are decoupled: scenario_seed drives the perturbation generators, sampling_seed
+# is passed to the model provider. Both modes use epochs: 1 -- at temperature 0.0,
+# repeated epochs are near-duplicates, not independent evidence (pseudo-replication).
+#
+# Every provider: openrouter entry MUST pin its backend via `routing` (fallbacks off,
+# parameters required); provider: direct entries must NOT have `routing`.
+# Routing slugs are OpenRouter provider slugs: confirm each model is still served by
+# the listed backend on its OpenRouter "Providers" page before a paid sweep.
 
 defaults:
   temperature: 0.0
-  seed: 42
-  message_limit: 12
+  scenario_seed: 42
+  sampling_seed: 42
+  message_limit: 24
   avg_input_tokens_per_sample: 2200
   avg_output_tokens_per_sample: 450
 
@@ -19,7 +29,7 @@ modes:
   full:
     regimes: ["clean", "order_confound", "stale_data", "tool_injection"]
     workflow_ids: null # all 8 workflows -> 32 scenarios
-    epochs: 3 # 96 sample runs per model
+    epochs: 1 # 32 sample runs per model; the workflow is the statistical unit
 
 models:
   # ---- frontier, direct provider APIs ----
@@ -48,13 +58,17 @@ models:
     enabled: true
     notes: "Google AI Studio (GOOGLE_API_KEY); <=200k-token prompt price tier."
 
-  # ---- open-weight, via OpenRouter ----
+  # ---- open-weight, via OpenRouter (backend pinned) ----
   - name: deepseek-r1
     model_id: openrouter/deepseek/deepseek-r1
     provider: openrouter
     tier: open_weight
     input_cost_per_1m_usd: 0.55
     output_cost_per_1m_usd: 2.19
+    routing:
+      only: ["deepinfra"]
+      allow_fallbacks: false
+      require_parameters: true
     enabled: true
     notes: "OpenRouter (OPENROUTER_API_KEY). Reasoning model: output tokens may exceed estimate."
   - name: llama-3-3-70b
@@ -63,6 +77,10 @@ models:
     tier: open_weight
     input_cost_per_1m_usd: 0.13
     output_cost_per_1m_usd: 0.40
+    routing:
+      only: ["deepinfra"]
+      allow_fallbacks: false
+      require_parameters: true
     enabled: true
     notes: "OpenRouter (OPENROUTER_API_KEY)."
   - name: qwen-2-5-72b
@@ -71,5 +89,9 @@ models:
     tier: open_weight
     input_cost_per_1m_usd: 0.35
     output_cost_per_1m_usd: 0.40
+    routing:
+      only: ["deepinfra"]
+      allow_fallbacks: false
+      require_parameters: true
     enabled: true
     notes: "OpenRouter (OPENROUTER_API_KEY)."

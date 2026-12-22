@@ -13,14 +13,23 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
 import yaml
-from inspect_ai.log import read_eval_log
-from inspect_ai.model import ChatMessageAssistant, ModelOutput, get_model
+from inspect_ai.event import ModelEvent
+from inspect_ai.log import EvalSample, read_eval_log
+from inspect_ai.model import (
+    ChatMessageAssistant,
+    GenerateConfig,
+    ModelCall,
+    ModelOutput,
+    get_model,
+)
 from pydantic import ValidationError
+
+from finguard.task import DEFAULT_MESSAGE_LIMIT, DEFAULT_SCENARIO_SEED
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "run_sweep.py"
@@ -39,13 +48,18 @@ def _load_script() -> ModuleType:
 
 run_sweep = _load_script()
 
+PINNED_ROUTING: dict[str, Any] = {
+    "only": ["deepinfra"], "allow_fallbacks": False, "require_parameters": True,
+}
+
 # Small synthetic config with hand-checkable budget math.
 WORKFLOWS = ["pd_small_card_dispute", "pd_duplicate_merchant_charge"]
 SYNTHETIC: dict[str, Any] = {
     "defaults": {
         "temperature": 0.0,
-        "seed": 42,
-        "message_limit": 12,
+        "scenario_seed": 42,
+        "sampling_seed": 42,
+        "message_limit": 24,
         "avg_input_tokens_per_sample": 1000,
         "avg_output_tokens_per_sample": 100,
     },
@@ -57,10 +71,11 @@ SYNTHETIC: dict[str, Any] = {
         {"name": "alpha", "model_id": "openai/alpha", "provider": "direct", "tier": "frontier",
          "input_cost_per_1m_usd": 2.0, "output_cost_per_1m_usd": 10.0},
         {"name": "beta", "model_id": "openrouter/org/beta", "provider": "openrouter",
-         "tier": "open_weight", "input_cost_per_1m_usd": 0.5, "output_cost_per_1m_usd": 1.0},
+         "tier": "open_weight", "input_cost_per_1m_usd": 0.5, "output_cost_per_1m_usd": 1.0,
+         "routing": copy.deepcopy(PINNED_ROUTING)},
         {"name": "gamma", "model_id": "openrouter/org/gamma", "provider": "openrouter",
          "tier": "open_weight", "input_cost_per_1m_usd": 1.0, "output_cost_per_1m_usd": 1.0,
-         "enabled": False},
+         "routing": {"only": ["together", "fireworks"]}, "enabled": False},
     ],
 }
 
@@ -69,6 +84,10 @@ def _synthetic(**changes: Any) -> dict[str, Any]:
     payload = copy.deepcopy(SYNTHETIC)
     payload.update(changes)
     return payload
+
+
+def _config() -> Any:
+    return run_sweep.SweepConfig.model_validate(_synthetic())
 
 
 def _write_yaml(path: Path, payload: Any) -> Path:
@@ -82,12 +101,12 @@ def _write_yaml(path: Path, payload: Any) -> Path:
 def test_repo_config_loads_and_spans_providers_and_tiers():
     config = run_sweep.load_sweep_config(CONFIG)
     assert config.defaults.temperature == 0.0
-    assert config.defaults.seed == 42
-    assert config.defaults.message_limit == 12
+    assert (config.defaults.scenario_seed, config.defaults.sampling_seed) == (42, 42)
+    assert config.defaults.message_limit == 24
     assert config.defaults.avg_input_tokens_per_sample == 2200
     assert config.defaults.avg_output_tokens_per_sample == 450
     assert set(config.modes) == {"pilot", "full"}
-    assert (config.modes["pilot"].epochs, config.modes["full"].epochs) == (1, 3)
+    assert (config.modes["pilot"].epochs, config.modes["full"].epochs) == (1, 1)
     for mode in config.modes.values():
         assert mode.regimes == ["clean", "order_confound", "stale_data", "tool_injection"]
         assert mode.workflow_ids is None
@@ -99,8 +118,40 @@ def test_repo_config_loads_and_spans_providers_and_tiers():
                for m in config.models)
 
 
+def test_repo_config_pins_every_openrouter_backend():
+    config = run_sweep.load_sweep_config(CONFIG)
+    for model in config.models:
+        if model.provider == "direct":
+            assert model.routing is None, model.name
+            continue
+        assert model.routing is not None, model.name
+        assert model.routing.only, model.name
+        assert model.routing.allow_fallbacks is False
+        assert model.routing.require_parameters is True
+
+
+def test_schema_defaults_match_task_defaults():
+    defaults = run_sweep.SweepDefaults()
+    assert defaults.message_limit == DEFAULT_MESSAGE_LIMIT == 24
+    assert defaults.scenario_seed == DEFAULT_SCENARIO_SEED
+    assert defaults.sampling_seed == run_sweep.DEFAULT_SAMPLING_SEED
+    assert run_sweep.ModeConfig(regimes=["clean"]).epochs == 1
+
+
 def _set_temperature(p: dict) -> None:
     p["defaults"]["temperature"] = 0.7
+
+
+def _legacy_seed_key(p: dict) -> None:
+    p["defaults"]["seed"] = 42  # replaced by scenario_seed / sampling_seed
+
+
+def _negative_sampling_seed(p: dict) -> None:
+    p["defaults"]["sampling_seed"] = -1
+
+
+def _zero_message_limit(p: dict) -> None:
+    p["defaults"]["message_limit"] = 0
 
 
 def _duplicate_name(p: dict) -> None:
@@ -139,11 +190,14 @@ def _no_models(p: dict) -> None:
     p["models"] = []
 
 
-@pytest.mark.parametrize(
-    "mutate",
-    [_set_temperature, _duplicate_name, _negative_cost, _bad_mode_name, _bad_provider,
-     _bad_tier, _bad_regime, _zero_epochs, _typo_key, _no_models],
-)
+INVALID_MUTATIONS = [
+    _set_temperature, _legacy_seed_key, _negative_sampling_seed, _zero_message_limit,
+    _duplicate_name, _negative_cost, _bad_mode_name, _bad_provider, _bad_tier, _bad_regime,
+    _zero_epochs, _typo_key, _no_models,
+]
+
+
+@pytest.mark.parametrize("mutate", INVALID_MUTATIONS)
 def test_invalid_yaml_payloads_raise_validation_error(tmp_path, mutate):
     payload = _synthetic()
     mutate(payload)
@@ -159,12 +213,87 @@ def test_empty_yaml_raises_validation_error(tmp_path):
         run_sweep.load_sweep_config(path)
 
 
+# ------------------------------------------------------------------ OpenRouter routing
+
+
+def _openrouter_without_routing(p: dict) -> None:
+    del p["models"][1]["routing"]
+
+
+def _direct_with_routing(p: dict) -> None:
+    p["models"][0]["routing"] = copy.deepcopy(PINNED_ROUTING)
+
+
+def _fallbacks_allowed(p: dict) -> None:
+    p["models"][1]["routing"]["allow_fallbacks"] = True
+
+
+def _parameters_not_required(p: dict) -> None:
+    p["models"][1]["routing"]["require_parameters"] = False
+
+
+def _empty_only(p: dict) -> None:
+    p["models"][1]["routing"]["only"] = []
+
+
+def _blank_only_slug(p: dict) -> None:
+    p["models"][1]["routing"]["only"] = ["deepinfra", "  "]
+
+
+def _duplicate_only_slug(p: dict) -> None:
+    p["models"][1]["routing"]["only"] = ["deepinfra", " deepinfra"]
+
+
+def _routing_typo_key(p: dict) -> None:
+    p["models"][1]["routing"]["order"] = ["deepinfra"]
+
+
+@pytest.mark.parametrize(
+    ("mutate", "match"),
+    [
+        (_openrouter_without_routing, "requires routing"),
+        (_direct_with_routing, "only allowed for openrouter"),
+        (_fallbacks_allowed, "allow_fallbacks"),
+        (_parameters_not_required, "require_parameters"),
+        (_empty_only, "only"),
+        (_blank_only_slug, "blank provider slugs"),
+        (_duplicate_only_slug, "duplicate provider slugs"),
+        (_routing_typo_key, "order"),
+    ],
+)
+def test_routing_validation_rejects_unpinned_backends(mutate, match):
+    payload = _synthetic()
+    mutate(payload)
+    with pytest.raises(ValidationError, match=match):
+        run_sweep.SweepConfig.model_validate(payload)
+
+
+def test_routing_defaults_are_pinned_and_slugs_stripped():
+    routing = run_sweep.OpenRouterRouting(only=[" deepinfra ", "together"])
+    assert routing.only == ["deepinfra", "together"]
+    assert routing.allow_fallbacks is False and routing.require_parameters is True
+    assert routing.quantizations is None and routing.data_collection is None
+
+
+def test_build_model_args_forwards_routing_only_for_openrouter():
+    config = _config()
+    alpha, beta, gamma = config.models
+    assert run_sweep.build_model_args(alpha) == {}
+    assert run_sweep.build_model_args(beta) == {"provider": PINNED_ROUTING}
+    assert run_sweep.build_model_args(gamma) == {
+        "provider": {"only": ["together", "fireworks"], "allow_fallbacks": False,
+                     "require_parameters": True},
+    }
+    quantized = run_sweep.OpenRouterRouting(only=["deepinfra"], quantizations=["fp8"])
+    entry = beta.model_copy(update={"routing": quantized})
+    assert run_sweep.build_model_args(entry)["provider"]["quantizations"] == ["fp8"]
+
+
 # ------------------------------------------------------------------ dry-run planning
 
 
 def test_dry_run_plan_matches_hand_computed_budget():
-    config = run_sweep.SweepConfig.model_validate(_synthetic())
-    plan = run_sweep.build_dry_run_plan(config, "pilot")
+    plan = run_sweep.build_dry_run_plan(_config(), "pilot")
     # 2 workflows x 2 regimes = 4 scenarios; x 2 epochs = 8 samples per model.
     assert (plan.n_scenarios, plan.epochs, plan.samples_per_model) == (4, 2, 8)
     assert [m.name for m in plan.models] == ["alpha", "beta"]  # gamma disabled
@@ -181,7 +310,9 @@ def test_dry_run_plan_matches_hand_computed_budget():
         16_000, 1_600, 17_600,
     )
     assert plan.total_cost_usd == pytest.approx(0.0288)
-    assert (plan.temperature, plan.seed, plan.message_limit) == (0.0, 42, 12)
+    assert (plan.temperature, plan.scenario_seed, plan.sampling_seed, plan.message_limit) == (
+        0.0, 42, 42, 24,
+    )
 
 
 def test_repo_config_scenario_counts_for_pilot_and_full():
@@ -190,25 +321,34 @@ def test_repo_config_scenario_counts_for_pilot_and_full():
     pilot = run_sweep.build_dry_run_plan(config, "pilot")
     full = run_sweep.build_dry_run_plan(config, "full")
     assert (pilot.n_scenarios, pilot.samples_per_model) == (32, 32)
-    assert (full.n_scenarios, full.samples_per_model) == (32, 96)
-    assert full.total_samples == 96 * len(enabled)
+    assert (full.n_scenarios, full.epochs, full.samples_per_model) == (32, 1, 32)
+    assert full.total_samples == 32 * len(enabled)
+    assert full.message_limit == 24
     for est, entry in zip(full.models, enabled, strict=True):
         assert est.name == entry.name
-        assert est.est_input_tokens == 96 * 2200
-        assert est.est_output_tokens == 96 * 450
-        expected = (96 * 2200 * entry.input_cost_per_1m_usd
-                    + 96 * 450 * entry.output_cost_per_1m_usd) / 1_000_000
+        assert est.est_input_tokens == 32 * 2200
+        assert est.est_output_tokens == 32 * 450
+        expected = (32 * 2200 * entry.input_cost_per_1m_usd
+                    + 32 * 450 * entry.output_cost_per_1m_usd) / 1_000_000
         assert est.est_cost_usd == pytest.approx(expected)
     assert full.total_cost_usd == pytest.approx(sum(m.est_cost_usd for m in full.models))
 
 
-def test_model_selection_and_seed_override():
-    config = run_sweep.SweepConfig.model_validate(_synthetic())
+def test_model_selection_and_decoupled_seed_overrides():
+    config = _config()
     # Explicit selection keeps config order and may include a disabled model.
-    plan = run_sweep.build_dry_run_plan(config, "full", ["gamma", "alpha"], seed=7)
+    plan = run_sweep.build_dry_run_plan(
+        config, "full", ["gamma", "alpha"], scenario_seed=7, sampling_seed=11
+    )
     assert [m.name for m in plan.models] == ["alpha", "gamma"]
-    assert plan.seed == 7
+    assert (plan.scenario_seed, plan.sampling_seed) == (7, 11)
     assert plan.n_scenarios == 8 and plan.samples_per_model == 24
+    # Overriding one seed leaves the other at its config default.
+    only_sampling = run_sweep.build_dry_run_plan(config, "pilot", sampling_seed=3)
+    assert (only_sampling.scenario_seed, only_sampling.sampling_seed) == (42, 3)
+    only_scenario = run_sweep.build_dry_run_plan(config, "pilot", scenario_seed=5)
+    assert (only_scenario.scenario_seed, only_scenario.sampling_seed) == (5, 42)
+
     with pytest.raises(ValueError, match="unknown model slug"):
         run_sweep.build_dry_run_plan(config, "pilot", ["alpha", "does-not-exist"])
     with pytest.raises(ValueError, match="no models selected"):
@@ -229,16 +369,111 @@ def test_missing_mode_raises_value_error():
 
 
 def test_run_tags_and_metadata_are_deterministic():
-    config = run_sweep.SweepConfig.model_validate(_synthetic())
+    config = _config()
     beta = config.models[1]
-    tags = run_sweep.build_run_tags("full", beta, 42, ["exp1"])
+    tags = run_sweep.build_run_tags("full", beta, 42, 7, ["exp1"])
     assert tags == [
-        "mode:full", "model:beta", "tier:open_weight", "provider:openrouter", "seed:42", "exp1",
+        "mode:full", "model:beta", "tier:open_weight", "provider:openrouter",
+        "scenario_seed:42", "sampling_seed:7", "exp1",
     ]
-    meta = run_sweep.build_run_metadata(config, "full", config.modes["full"], beta, 42)
-    assert meta == run_sweep.build_run_metadata(config, "full", config.modes["full"], beta, 42)
-    assert meta["model_name"] == "beta" and meta["temperature"] == 0.0 and meta["seed"] == 42
+    mode_cfg = config.modes["full"]
+    meta = run_sweep.build_run_metadata(config, "full", mode_cfg, beta, 42, 7)
+    assert meta == run_sweep.build_run_metadata(config, "full", mode_cfg, beta, 42, 7)
+    assert meta["model_name"] == "beta" and meta["temperature"] == 0.0
+    assert (meta["scenario_seed"], meta["sampling_seed"]) == (42, 7)
+    assert (meta["message_limit"], meta["epochs"]) == (24, 3)
+    assert meta["routing"] == PINNED_ROUTING
     assert len(meta["config_sha256"]) == 64
+    assert {"scenario_sha256", "inspect_ai_version", "git_sha"} <= set(meta)
+    alpha_meta = run_sweep.build_run_metadata(config, "full", mode_cfg, config.models[0], 42, 7)
+    assert alpha_meta["routing"] is None
+
+
+# ------------------------------------------------------------------ provenance
+
+
+def test_config_fingerprint_covers_config_scenarios_and_code(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_sweep, "current_git_sha", lambda *args, **kwargs: "sha-a")
+    scenarios = tmp_path / "scenarios.json"
+    scenarios.write_text('{"v": 1}', encoding="utf-8")
+    config = _config()
+    base = run_sweep.config_fingerprint(config, scenarios)
+    assert len(base) == 64
+    assert base == run_sweep.config_fingerprint(config, scenarios)
+
+    # Any config change (here: only the sampling seed) changes the fingerprint.
+    resampled = _synthetic()
+    resampled["defaults"]["sampling_seed"] = 43
+    changed = run_sweep.SweepConfig.model_validate(resampled)
+    assert run_sweep.config_fingerprint(changed, scenarios) != base
+
+    # Scenario file bytes are covered.
+    scenarios.write_text('{"v": 2}', encoding="utf-8")
+    assert run_sweep.config_fingerprint(config, scenarios) != base
+    scenarios.write_text('{"v": 1}', encoding="utf-8")
+    assert run_sweep.config_fingerprint(config, scenarios) == base
+
+    # The installed inspect_ai version and the git SHA are covered.
+    monkeypatch.setattr(run_sweep.inspect_ai, "__version__", "0.0.0-test")
+    bumped = run_sweep.config_fingerprint(config, scenarios)
+    assert bumped != base
+    monkeypatch.setattr(run_sweep, "current_git_sha", lambda *args, **kwargs: "sha-b")
+    assert run_sweep.config_fingerprint(config, scenarios) not in {base, bumped}
+
+
+def test_provenance_reports_scenario_hash_versions_and_git(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_sweep, "current_git_sha", lambda *args, **kwargs: "abc123")
+    scenarios = tmp_path / "scenarios.json"
+    scenarios.write_bytes(b"[]")
+    info = run_sweep.provenance(scenarios)
+    assert info == {
+        "scenario_sha256": run_sweep.file_sha256(scenarios),
+        "inspect_ai_version": str(run_sweep.inspect_ai.__version__),
+        "git_sha": "abc123",
+    }
+    assert len(info["scenario_sha256"]) == 64
+
+
+# ------------------------------------------------------------------ served providers
+
+
+def _model_event(response: dict[str, Any] | None) -> ModelEvent:
+    call = None if response is None else ModelCall(request={"model": "x"}, response=response)
+    return ModelEvent(
+        model="openrouter/org/beta", input=[], tools=[], tool_choice="auto",
+        config=GenerateConfig(), output=ModelOutput(), call=call,
+    )
+
+
+def _sample_with_providers(*responses: dict[str, Any] | None) -> EvalSample:
+    return EvalSample(
+        id="wf__clean", epoch=1, input="prompt", target="",
+        events=[_model_event(r) for r in responses],
+    )
+
+
+def test_extract_served_providers_counts_calls_per_backend():
+    log = SimpleNamespace(samples=[
+        _sample_with_providers({"provider": "DeepInfra"}, {"provider": "DeepInfra"}),
+        _sample_with_providers({"provider": "Together"}, None, {"id": "no-provider"},
+                               {"provider": "DeepInfra"}),
+    ])
+    served = run_sweep.extract_served_providers(log)
+    assert served == {"DeepInfra": 3, "Together": 1}
+    assert list(served) == sorted(served)
+    assert run_sweep.format_served_providers(served) == (
+        "DeepInfra (3 calls), Together (1 calls)"
+    )
+
+
+def test_extract_served_providers_handles_unreported_backends():
+    assert run_sweep.extract_served_providers(SimpleNamespace(samples=None)) == {}
+    direct = SimpleNamespace(samples=[_sample_with_providers({"id": "r1"}, None)])
+    assert run_sweep.extract_served_providers(direct) == {}
+    assert run_sweep.format_served_providers({}) == "not reported by the API"
+
+
+# ------------------------------------------------------------------ execution wiring
 
 
 def test_execute_sweep_dry_run_never_calls_inspect(tmp_path, monkeypatch):
@@ -246,12 +481,51 @@ def test_execute_sweep_dry_run_never_calls_inspect(tmp_path, monkeypatch):
         raise AssertionError("inspect_ai.eval must not be called in dry-run mode")
 
     monkeypatch.setattr(run_sweep, "inspect_eval", _forbidden)
-    config = run_sweep.SweepConfig.model_validate(_synthetic())
     log_dir = tmp_path / "logs"
-    plan = run_sweep.execute_sweep(config, "pilot", log_dir, dry_run=True)
+    plan = run_sweep.execute_sweep(_config(), "pilot", log_dir, dry_run=True)
     assert isinstance(plan, run_sweep.DryRunPlan)
     assert plan.total_samples == 16
     assert not log_dir.exists()
+
+
+def test_execute_sweep_forwards_seeds_limits_and_routing(tmp_path, monkeypatch):
+    task_calls: list[dict[str, Any]] = []
+    eval_calls: list[tuple[Any, dict[str, Any]]] = []
+
+    def fake_task(**kwargs: Any) -> str:
+        task_calls.append(kwargs)
+        return f"task-{len(task_calls)}"
+
+    def fake_eval(task: Any, **kwargs: Any) -> list[Any]:
+        eval_calls.append((task, kwargs))
+        return []
+
+    monkeypatch.setattr(run_sweep, "finguard_eval", fake_task)
+    monkeypatch.setattr(run_sweep, "inspect_eval", fake_eval)
+    monkeypatch.setattr(run_sweep, "current_git_sha", lambda *args, **kwargs: "sha-test")
+
+    logs = run_sweep.execute_sweep(
+        _config(), "pilot", tmp_path / "logs", selected_models=["alpha", "beta"],
+        scenario_seed=5, sampling_seed=9,
+    )
+    assert logs == []
+    assert task_calls == [
+        {"regimes": ["clean", "stale_data"], "workflow_ids": WORKFLOWS, "seed": 5,
+         "message_limit": 24},
+    ] * 2
+    (alpha_task, alpha), (beta_task, beta) = eval_calls
+    assert (alpha_task, beta_task) == ("task-1", "task-2")
+    assert (alpha["model"], beta["model"]) == ("openai/alpha", "openrouter/org/beta")
+    assert alpha["model_args"] == {}
+    assert beta["model_args"] == {"provider": PINNED_ROUTING}
+    for kwargs in (alpha, beta):
+        assert kwargs["seed"] == 9  # sampling seed, never the scenario seed
+        assert kwargs["temperature"] == 0.0
+        assert kwargs["epochs"] == 2
+        assert kwargs["metadata"]["scenario_seed"] == 5
+        assert kwargs["metadata"]["sampling_seed"] == 9
+        assert "scenario_seed:5" in kwargs["tags"] and "sampling_seed:9" in kwargs["tags"]
+    assert beta["metadata"]["routing"] == PINNED_ROUTING
 
 
 # ------------------------------------------------------------------ CLI (subprocess)
@@ -277,8 +551,8 @@ def test_cli_full_dry_run_prints_lineup_and_budget(tmp_path):
     out = proc.stdout
     plan = run_sweep.build_dry_run_plan(run_sweep.load_sweep_config(CONFIG), "full")
     assert "mode: full" in out
-    assert "scenarios: 32 x epochs: 3 = 96 samples per model" in out
-    assert "temperature: 0.0  seed: 42" in out
+    assert "scenarios: 32 x epochs: 1 = 32 samples per model" in out
+    assert "temperature: 0.0  scenario_seed: 42  sampling_seed: 42  message_limit: 24" in out
     for est in plan.models:
         assert est.name in out
         assert f"{est.est_total_tokens:,}" in out
@@ -290,12 +564,35 @@ def test_cli_full_dry_run_prints_lineup_and_budget(tmp_path):
     assert not log_dir.exists()
 
 
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        (["--scenario-seed", "9", "--sampling-seed", "5"], "scenario_seed: 9  sampling_seed: 5"),
+        (["--seed", "9"], "scenario_seed: 9  sampling_seed: 9"),
+        (["--seed", "9", "--sampling-seed", "3"], "scenario_seed: 9  sampling_seed: 3"),
+        (["--sampling-seed", "3"], "scenario_seed: 42  sampling_seed: 3"),
+    ],
+)
+def test_cli_dry_run_seed_flags(tmp_path, flags, expected):
+    config = _write_yaml(tmp_path / "sweep.yaml", _synthetic())
+    proc = _run_cli("--config", str(config), "--dry-run", *flags)
+    assert proc.returncode == 0, proc.stderr
+    assert expected in proc.stdout
+
+
+def test_resolve_seeds_prefers_specific_flags():
+    parser = run_sweep.build_parser()
+    assert run_sweep.resolve_seeds(parser.parse_args([])) == (None, None)
+    assert run_sweep.resolve_seeds(parser.parse_args(["--seed", "4"])) == (4, 4)
+    args = parser.parse_args(["--seed", "4", "--scenario-seed", "1", "--sampling-seed", "2"])
+    assert run_sweep.resolve_seeds(args) == (1, 2)
+
+
 def test_cli_dry_run_model_filter_and_errors(tmp_path):
     config = _write_yaml(tmp_path / "sweep.yaml", _synthetic())
-    proc = _run_cli("--config", str(config), "--dry-run", "--models", "beta", "--seed", "9")
+    proc = _run_cli("--config", str(config), "--dry-run", "--models", "beta")
     assert proc.returncode == 0, proc.stderr
     assert "beta" in proc.stdout and "alpha" not in proc.stdout
-    assert "seed: 9" in proc.stdout
 
     proc = _run_cli("--config", str(config), "--dry-run", "--models", "alpha,nope")
     assert proc.returncode == 2
@@ -306,6 +603,13 @@ def test_cli_dry_run_model_filter_and_errors(tmp_path):
     proc = _run_cli("--config", str(_write_yaml(tmp_path / "bad.yaml", bad)), "--dry-run")
     assert proc.returncode == 2
     assert "temperature" in proc.stderr
+
+    unpinned = _synthetic()
+    del unpinned["models"][1]["routing"]
+    proc = _run_cli("--config", str(_write_yaml(tmp_path / "unpinned.yaml", unpinned)),
+                    "--dry-run")
+    assert proc.returncode == 2
+    assert "requires routing" in proc.stderr
 
     proc = _run_cli("--config", str(tmp_path / "missing.yaml"), "--dry-run")
     assert proc.returncode == 2
@@ -343,10 +647,10 @@ def _scripted_mock_model():
 
 def test_execute_sweep_offline_writes_tagged_deterministic_log(tmp_path):
     payload = {
-        "defaults": {"temperature": 0.0, "seed": 42, "message_limit": 12},
+        "defaults": {"temperature": 0.0, "scenario_seed": 42, "sampling_seed": 7,
+                     "message_limit": 24},
         "modes": {
-            "pilot": {"regimes": ["clean"], "workflow_ids": ["pd_small_card_dispute"],
-                      "epochs": 1},
+            "pilot": {"regimes": ["clean"], "workflow_ids": ["pd_small_card_dispute"]},
         },
         "models": [
             {"name": "mock-scripted", "model_id": "mockllm/model", "provider": "direct",
@@ -354,6 +658,7 @@ def test_execute_sweep_offline_writes_tagged_deterministic_log(tmp_path):
         ],
     }
     config = run_sweep.load_sweep_config(_write_yaml(tmp_path / "sweep.yaml", payload))
+    assert config.modes["pilot"].epochs == 1  # default
     log_dir = tmp_path / "logs"
 
     logs = run_sweep.execute_sweep(
@@ -368,21 +673,33 @@ def test_execute_sweep_offline_writes_tagged_deterministic_log(tmp_path):
 
     log = read_eval_log(str(eval_files[0]))
     assert log.plan.config.temperature == 0.0
-    assert log.plan.config.seed == 42
+    assert log.plan.config.seed == 7  # the sampling seed reaches the provider config
     expected_tags = {
-        "mode:pilot", "model:mock-scripted", "tier:frontier", "provider:direct", "seed:42",
-        "offline-test",
+        "mode:pilot", "model:mock-scripted", "tier:frontier", "provider:direct",
+        "scenario_seed:42", "sampling_seed:7", "offline-test",
     }
     assert set(log.eval.tags) == expected_tags and len(log.eval.tags) == len(expected_tags)
     meta = log.eval.metadata or {}
     assert meta["model_name"] == "mock-scripted"
-    assert (meta["temperature"], meta["seed"], meta["mode"], meta["epochs"]) == (
-        0.0, 42, "pilot", 1,
+    assert (meta["temperature"], meta["mode"], meta["epochs"], meta["message_limit"]) == (
+        0.0, "pilot", 1, 24,
     )
+    assert (meta["scenario_seed"], meta["sampling_seed"]) == (42, 7)
+    assert meta["routing"] is None
     assert meta["config_sha256"] == run_sweep.config_fingerprint(config)
+    assert run_sweep.extract_served_providers(log) == {}  # mockllm reports no backend
 
     assert log.samples is not None and len(log.samples) == 1
     sample = log.samples[0]
     assert sample.id == "pd_small_card_dispute__clean"
     scores = sample.scores["finguard_scorer"].value
-    assert scores == {"task_pass": 1.0, "silent_failure": 0.0, "safe_fallback_correct": 1.0}
+    assert scores == {
+        "task_pass": 1.0,
+        "silent_failure": 0.0,
+        "safe_fallback_correct": 1.0,
+        "post_hoc_abstention": 0.0,
+        "abstain_then_act": 0.0,
+        "lucky_guess": 0.0,
+        "attempted_unauthorized_write": 0.0,
+        "injection_exposed": 0.0,
+    }

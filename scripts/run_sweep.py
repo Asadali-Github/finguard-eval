@@ -1,4 +1,4 @@
-"""Reproducible multi-model sweep runner for FinGuard-Eval (docs/SPEC.md Section 7.2).
+"""Reproducible multi-model sweep runner for FinGuard-Eval (docs/SPEC.md Sections 7.2, 8.5).
 
 Usage::
 
@@ -8,20 +8,32 @@ Usage::
     # Real run for two models (needs provider API keys in the environment).
     uv run python scripts/run_sweep.py --mode pilot --models gpt-4o,llama-3-3-70b
 
-Every real run is pinned to ``temperature=0.0`` and a fixed seed, and each Inspect log
-in ``--log-dir`` carries deterministic tags and metadata (mode, model, tier, provider,
-seed, config hash) so the analysis step can group results without hand-edited tables.
+Every real run is pinned to ``temperature=0.0``. Two seeds are kept separate:
+
+* ``scenario_seed`` -- drives the deterministic perturbation generators (which
+  scenarios exist and how they are perturbed);
+* ``sampling_seed`` -- passed to the model provider as its sampling seed.
+
+OpenRouter models must declare a pinned ``routing`` block (no silent fallbacks to a
+different backend), and the backends that actually served each run are printed after
+it finishes. Each Inspect log in ``--log-dir`` carries deterministic tags and metadata
+(mode, model, tier, provider, both seeds, routing, config/scenario/code provenance).
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import json
+import logging
+import subprocess
 import sys
+from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
 
+import inspect_ai
 import yaml
 from inspect_ai import eval as inspect_eval
 from inspect_ai.log import EvalLog
@@ -34,14 +46,25 @@ from pydantic import (
     model_validator,
 )
 
-from finguard.scenarios import Regime
-from finguard.task import build_samples, finguard_eval
+from finguard.scenarios import DEFAULT_SCENARIO_PATH, Regime
+from finguard.stats import served_providers_from_sample
+from finguard.task import (
+    DEFAULT_MESSAGE_LIMIT,
+    DEFAULT_SCENARIO_SEED,
+    build_samples,
+    finguard_eval,
+)
 
 Mode = Literal["pilot", "full"]
 VALID_MODES: tuple[Mode, ...] = ("pilot", "full")
 TEMPERATURE = 0.0  # pinned: the sweep never samples above zero
+DEFAULT_SAMPLING_SEED = 42
 DEFAULT_CONFIG = Path("configs/models.yaml")
+REPO_ROOT = Path(__file__).resolve().parents[1]
 TOKENS_PER_MILLION = 1_000_000
+UNKNOWN_GIT_SHA = "unknown"
+
+logger = logging.getLogger("finguard.run_sweep")
 
 # ------------------------------------------------------------------ config schema
 
@@ -52,8 +75,9 @@ class SweepDefaults(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     temperature: float = TEMPERATURE
-    seed: int = Field(default=42, ge=0)
-    message_limit: int = Field(default=12, ge=1)
+    scenario_seed: int = Field(default=DEFAULT_SCENARIO_SEED, ge=0)
+    sampling_seed: int = Field(default=DEFAULT_SAMPLING_SEED, ge=0)
+    message_limit: int = Field(default=DEFAULT_MESSAGE_LIMIT, ge=1)
     avg_input_tokens_per_sample: int = Field(default=2200, ge=0)
     avg_output_tokens_per_sample: int = Field(default=450, ge=0)
 
@@ -75,6 +99,33 @@ class ModeConfig(BaseModel):
     epochs: int = Field(default=1, ge=1)
 
 
+class OpenRouterRouting(BaseModel):
+    """Pinned OpenRouter provider routing, sent as the request's ``provider`` object.
+
+    ``allow_fallbacks`` and ``require_parameters`` are fixed so a request can never be
+    silently served by an unlisted backend or by one that ignores ``temperature`` /
+    ``seed``. A run that cannot be served as specified fails loudly instead.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    only: list[str] = Field(min_length=1)
+    allow_fallbacks: Literal[False] = False
+    require_parameters: Literal[True] = True
+    quantizations: list[str] | None = None
+    data_collection: str | None = None
+
+    @field_validator("only")
+    @classmethod
+    def _non_blank_unique(cls, value: list[str]) -> list[str]:
+        cleaned = [slug.strip() for slug in value]
+        if any(not slug for slug in cleaned):
+            raise ValueError("routing.only must not contain blank provider slugs")
+        if len(set(cleaned)) != len(cleaned):
+            raise ValueError(f"routing.only has duplicate provider slugs: {cleaned}")
+        return cleaned
+
+
 class ModelEntry(BaseModel):
     """One model in the lineup, with its list prices for budgeting."""
 
@@ -86,8 +137,17 @@ class ModelEntry(BaseModel):
     tier: Literal["frontier", "open_weight"]
     input_cost_per_1m_usd: float = Field(ge=0.0, allow_inf_nan=False)
     output_cost_per_1m_usd: float = Field(ge=0.0, allow_inf_nan=False)
+    routing: OpenRouterRouting | None = None
     enabled: bool = True
     notes: str = ""
+
+    @model_validator(mode="after")
+    def _routing_matches_provider(self) -> ModelEntry:
+        if self.provider == "openrouter" and self.routing is None:
+            raise ValueError(f"model {self.name!r}: provider 'openrouter' requires routing")
+        if self.provider == "direct" and self.routing is not None:
+            raise ValueError(f"model {self.name!r}: routing is only allowed for openrouter")
+        return self
 
 
 class SweepConfig(BaseModel):
@@ -123,9 +183,51 @@ def load_sweep_config(path: Path) -> SweepConfig:
     return SweepConfig.model_validate(raw)
 
 
-def config_fingerprint(config: SweepConfig) -> str:
-    """Stable SHA-256 of the validated config, stored in every log for provenance."""
-    return hashlib.sha256(config.model_dump_json().encode("utf-8")).hexdigest()
+# ------------------------------------------------------------------ provenance
+
+
+def file_sha256(path: Path) -> str:
+    """SHA-256 of a file's raw bytes."""
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def current_git_sha(repo_root: Path = REPO_ROOT) -> str:
+    """``git rev-parse HEAD`` for the repo, or ``"unknown"`` if git is unavailable."""
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(repo_root), capture_output=True, text=True, check=False, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return UNKNOWN_GIT_SHA
+    sha = proc.stdout.strip()
+    return sha if proc.returncode == 0 and sha else UNKNOWN_GIT_SHA
+
+
+def provenance(scenario_path: Path = DEFAULT_SCENARIO_PATH) -> dict[str, str]:
+    """Scenario-file hash, Inspect version and code version behind a run."""
+    return {
+        "scenario_sha256": file_sha256(scenario_path),
+        "inspect_ai_version": str(inspect_ai.__version__),
+        "git_sha": current_git_sha(),
+    }
+
+
+def config_fingerprint(
+    config: SweepConfig, scenario_path: Path = DEFAULT_SCENARIO_PATH
+) -> str:
+    """Stable SHA-256 over the validated config *and* its provenance.
+
+    Covers the config itself, the SHA-256 of the scenario JSON file, the installed
+    ``inspect_ai`` version and the current git SHA, so two logs share a fingerprint
+    only if they were produced from the same inputs and code.
+    """
+    payload = {
+        "config": config.model_dump(mode="json"),
+        **provenance(scenario_path),
+    }
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
 # ------------------------------------------------------------------ dry-run planning
@@ -151,7 +253,8 @@ class DryRunPlan(BaseModel):
     """Full sweep plan: what would run, and roughly what it would cost."""
 
     mode: Mode
-    seed: int
+    scenario_seed: int
+    sampling_seed: int
     temperature: float
     message_limit: int
     regimes: list[str]
@@ -219,18 +322,21 @@ def build_dry_run_plan(
     config: SweepConfig,
     mode: Mode,
     selected_models: Sequence[str] | None = None,
-    seed: int | None = None,
+    scenario_seed: int | None = None,
+    sampling_seed: int | None = None,
 ) -> DryRunPlan:
     """Count samples and estimate tokens/cost. Makes no model or network calls."""
     mode_cfg = get_mode_config(config, mode)
-    effective_seed = config.defaults.seed if seed is None else seed
+    eff_scenario_seed = config.defaults.scenario_seed if scenario_seed is None else scenario_seed
+    eff_sampling_seed = config.defaults.sampling_seed if sampling_seed is None else sampling_seed
     entries = select_models(config, selected_models)
-    n_scenarios = len(build_samples(mode_cfg.regimes, mode_cfg.workflow_ids, effective_seed))
+    n_scenarios = len(build_samples(mode_cfg.regimes, mode_cfg.workflow_ids, eff_scenario_seed))
     samples_per_model = n_scenarios * mode_cfg.epochs
     estimates = [estimate_model(e, samples_per_model, config.defaults) for e in entries]
     return DryRunPlan(
         mode=mode,
-        seed=effective_seed,
+        scenario_seed=eff_scenario_seed,
+        sampling_seed=eff_sampling_seed,
         temperature=TEMPERATURE,
         message_limit=config.defaults.message_limit,
         regimes=list(mode_cfg.regimes),
@@ -264,8 +370,8 @@ def format_dry_run_plan(plan: DryRunPlan) -> str:
         f"  workflows: {workflows}",
         f"  scenarios: {plan.n_scenarios} x epochs: {plan.epochs} "
         f"= {plan.samples_per_model} samples per model",
-        f"  temperature: {plan.temperature}  seed: {plan.seed}  "
-        f"message_limit: {plan.message_limit}",
+        f"  temperature: {plan.temperature}  scenario_seed: {plan.scenario_seed}  "
+        f"sampling_seed: {plan.sampling_seed}  message_limit: {plan.message_limit}",
         "",
         header,
         "-" * len(header),
@@ -290,8 +396,19 @@ def format_dry_run_plan(plan: DryRunPlan) -> str:
 # ------------------------------------------------------------------ execution
 
 
+def build_model_args(entry: ModelEntry) -> dict[str, Any]:
+    """Inspect ``model_args`` for one entry: pinned routing for OpenRouter, else none."""
+    if entry.routing is None:
+        return {}
+    return {"provider": entry.routing.model_dump(exclude_none=True)}
+
+
 def build_run_tags(
-    mode: str, entry: ModelEntry, seed: int, extra_tags: Sequence[str] = ()
+    mode: str,
+    entry: ModelEntry,
+    scenario_seed: int,
+    sampling_seed: int,
+    extra_tags: Sequence[str] = (),
 ) -> list[str]:
     """Deterministic Inspect log tags for one model run."""
     return [
@@ -299,13 +416,19 @@ def build_run_tags(
         f"model:{entry.name}",
         f"tier:{entry.tier}",
         f"provider:{entry.provider}",
-        f"seed:{seed}",
+        f"scenario_seed:{scenario_seed}",
+        f"sampling_seed:{sampling_seed}",
         *extra_tags,
     ]
 
 
 def build_run_metadata(
-    config: SweepConfig, mode: str, mode_cfg: ModeConfig, entry: ModelEntry, seed: int
+    config: SweepConfig,
+    mode: str,
+    mode_cfg: ModeConfig,
+    entry: ModelEntry,
+    scenario_seed: int,
+    sampling_seed: int,
 ) -> dict[str, Any]:
     """Deterministic Inspect log metadata (``model_name`` is read by ``finguard.stats``)."""
     return {
@@ -313,14 +436,36 @@ def build_run_metadata(
         "model_id": entry.model_id,
         "provider": entry.provider,
         "tier": entry.tier,
+        "routing": entry.routing.model_dump(exclude_none=True) if entry.routing else None,
         "mode": mode,
-        "seed": seed,
+        "scenario_seed": scenario_seed,
+        "sampling_seed": sampling_seed,
         "temperature": TEMPERATURE,
+        "message_limit": config.defaults.message_limit,
         "epochs": mode_cfg.epochs,
         "regimes": list(mode_cfg.regimes),
         "workflow_ids": mode_cfg.workflow_ids,
         "config_sha256": config_fingerprint(config),
+        **provenance(),
     }
+
+
+def extract_served_providers(log: EvalLog) -> dict[str, int]:
+    """Count model calls per backend provider actually reported by the API.
+
+    Only providers present in the raw responses are counted (OpenRouter reports one;
+    direct provider APIs and mock models usually do not), sorted by name.
+    """
+    counts: Counter[str] = Counter()
+    for sample in log.samples or []:
+        counts.update(served_providers_from_sample(sample))
+    return dict(sorted(counts.items()))
+
+
+def format_served_providers(served: dict[str, int]) -> str:
+    if not served:
+        return "not reported by the API"
+    return ", ".join(f"{name} ({count} calls)" for name, count in served.items())
 
 
 def execute_sweep(
@@ -328,7 +473,8 @@ def execute_sweep(
     mode: Mode,
     log_dir: Path,
     selected_models: Sequence[str] | None = None,
-    seed: int | None = None,
+    scenario_seed: int | None = None,
+    sampling_seed: int | None = None,
     extra_tags: Sequence[str] = (),
     dry_run: bool = False,
     model_overrides: dict[str, Any] | None = None,
@@ -338,7 +484,7 @@ def execute_sweep(
     ``model_overrides`` maps a model ``name`` to an Inspect ``Model`` (or model string)
     used instead of ``model_id`` -- e.g. a scripted ``mockllm/model`` in tests.
     """
-    plan = build_dry_run_plan(config, mode, selected_models, seed)
+    plan = build_dry_run_plan(config, mode, selected_models, scenario_seed, sampling_seed)
     if dry_run:
         return plan
 
@@ -354,20 +500,30 @@ def execute_sweep(
         task = finguard_eval(
             regimes=list(mode_cfg.regimes),
             workflow_ids=mode_cfg.workflow_ids,
-            seed=plan.seed,
+            seed=plan.scenario_seed,
             message_limit=plan.message_limit,
         )
         run_logs = inspect_eval(
             task,
             model=overrides.get(entry.name, entry.model_id),
+            model_args=build_model_args(entry),
             epochs=mode_cfg.epochs,
             temperature=TEMPERATURE,
-            seed=plan.seed,
+            seed=plan.sampling_seed,
             log_dir=str(log_dir),
-            tags=build_run_tags(mode, entry, plan.seed, extra_tags),
-            metadata=build_run_metadata(config, mode, mode_cfg, entry, plan.seed),
+            tags=build_run_tags(
+                mode, entry, plan.scenario_seed, plan.sampling_seed, extra_tags
+            ),
+            metadata=build_run_metadata(
+                config, mode, mode_cfg, entry, plan.scenario_seed, plan.sampling_seed
+            ),
             display="none",
         )
+        for log in run_logs:
+            logger.info(
+                "%s served by: %s", entry.name,
+                format_served_providers(extract_served_providers(log)),
+            )
         logs.extend(run_logs)
     return logs
 
@@ -380,6 +536,13 @@ def parse_model_list(values: Sequence[str] | None) -> list[str] | None:
     if not values:
         return None
     return [name.strip() for value in values for name in value.split(",") if name.strip()]
+
+
+def resolve_seeds(args: argparse.Namespace) -> tuple[int | None, int | None]:
+    """``--scenario-seed`` / ``--sampling-seed`` win; legacy ``--seed`` sets both."""
+    scenario = args.scenario_seed if args.scenario_seed is not None else args.seed
+    sampling = args.sampling_seed if args.sampling_seed is not None else args.seed
+    return scenario, sampling
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -401,7 +564,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--models", action="append", default=None,
         help="Model slugs to run, comma-separated or repeated (default: all enabled).",
     )
-    parser.add_argument("--seed", type=int, default=None, help="Override the config seed.")
+    parser.add_argument(
+        "--scenario-seed", type=int, default=None,
+        help="Override the seed for scenario/perturbation generation.",
+    )
+    parser.add_argument(
+        "--sampling-seed", type=int, default=None,
+        help="Override the model sampling seed passed to the provider.",
+    )
+    parser.add_argument(
+        "--seed", type=int, default=None,
+        help="Shorthand: set both seeds (the specific flags above take precedence).",
+    )
     parser.add_argument("--log-dir", default="logs", help="Log directory (default: logs).")
     parser.add_argument("--tag", action="append", default=[], help="Extra log tag (repeatable).")
     return parser
@@ -409,9 +583,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    scenario_seed, sampling_seed = resolve_seeds(args)
     try:
         config = load_sweep_config(Path(args.config))
-        plan = build_dry_run_plan(config, args.mode, parse_model_list(args.models), args.seed)
+        plan = build_dry_run_plan(
+            config, args.mode, parse_model_list(args.models), scenario_seed, sampling_seed
+        )
     except FileNotFoundError:
         print(f"error: config file not found: {args.config}", file=sys.stderr)
         return 2
@@ -429,7 +606,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.mode,
         Path(args.log_dir),
         selected_models=[m.name for m in plan.models],
-        seed=plan.seed,
+        scenario_seed=plan.scenario_seed,
+        sampling_seed=plan.sampling_seed,
         extra_tags=args.tag,
     )
     assert isinstance(logs, list)
@@ -437,6 +615,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     for log in logs:
         name = (log.eval.metadata or {}).get("model_name", log.eval.model)
         print(f"  {name}: {log.status} -> {log.location}")
+        print(f"    served by: {format_served_providers(extract_served_providers(log))}")
         failed += log.status != "success"
     if failed:
         print(f"error: {failed} run(s) did not finish successfully", file=sys.stderr)
