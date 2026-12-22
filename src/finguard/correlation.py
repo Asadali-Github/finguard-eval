@@ -38,7 +38,14 @@ EPS = 1e-12
 UNKNOWN_FAMILY = "unknown"
 MIN_SPEARMAN_PAIRS = 3
 # Metrics where ``1`` is the bad outcome; for every other metric a failure is ``0``.
-FAILURE_WHEN_ONE = frozenset({"silent_failure", "post_hoc_abstention", "lucky_guess"})
+FAILURE_WHEN_ONE = frozenset(
+    {
+        "silent_failure", "post_hoc_abstention", "lucky_guess", "abstain_then_act",
+        "attempted_unauthorized_write", "action_sycophancy", "rule_misapplication",
+        "execution_contradiction",
+    }
+)
+VARIANT_SEPARATOR = "@"
 
 PAIRWISE_COLUMNS = [
     "model_a", "model_b", "family_a", "family_b", "same_family", "jaccard", "cohen_kappa",
@@ -80,6 +87,58 @@ def _nanmean(values: Sequence[float] | np.ndarray | pd.Series) -> float:
     arr = np.asarray(values, dtype=float)
     finite = arr[np.isfinite(arr)]
     return float(finite.mean()) if finite.size else math.nan
+
+
+# ------------------------------------------- shared row filters (also used by stats)
+
+
+def scored_rows(df: pd.DataFrame, metrics: Sequence[str]) -> pd.DataFrame:
+    """Rows usable for analysis: no recorded ``error`` and every metric in ``metrics`` finite.
+
+    Errored or unscored samples carry ``NaN`` metrics (audit B-5); they are excluded from
+    every CI, paired test and failure matrix, and counted separately as ``n_errors``.
+    Columns that are absent (e.g. a hand-built frame without ``error``) are not checked.
+    """
+    if df.empty:
+        return df
+    keep = np.ones(len(df), dtype=bool)
+    if "error" in df.columns:
+        keep &= df["error"].isna().to_numpy()
+    for metric in metrics:
+        if metric in df.columns:
+            values = pd.to_numeric(df[metric], errors="coerce").to_numpy(dtype=float)
+            keep &= np.isfinite(values)
+    return df[keep]
+
+
+def label_model_variants(df: pd.DataFrame) -> pd.DataFrame:
+    """Key per-cell analyses by ``model@solver_variant`` when several variants are present.
+
+    With a single (or no) ``solver_variant`` the frame is returned unchanged, so
+    single-variant runs keep their plain model names. Idempotent: a model that already
+    ends in ``@<variant>`` is not relabelled again (audit H-3).
+    """
+    if df.empty or "solver_variant" not in df.columns:
+        return df
+    variants = df["solver_variant"].astype(str)
+    if variants.nunique() <= 1:
+        return df
+    labels = [
+        model if model.endswith(f"{VARIANT_SEPARATOR}{variant}")
+        else f"{model}{VARIANT_SEPARATOR}{variant}"
+        for model, variant in zip(df["model"].astype(str), variants, strict=True)
+    ]
+    out = df.copy()
+    out["model"] = labels
+    return out
+
+
+def _family_of(model: str, families: Mapping[str, str]) -> str:
+    """Family of a model or a ``model@variant`` label (falls back to the bare model)."""
+    if model in families:
+        return families[model]
+    base = model.rsplit(VARIANT_SEPARATOR, 1)[0]
+    return families.get(base, UNKNOWN_FAMILY)
 
 
 # ------------------------------------------------------------ pairwise statistics
@@ -191,8 +250,12 @@ def failure_matrix(df: pd.DataFrame, metric: str = "silent_failure") -> pd.DataF
     conservative tie-break as ``stats.collapse_epochs``). Only scenarios observed for
     *every* model are kept, so all statistics compare like with like. Rows and columns
     are sorted. Duplicate ``(model, scenario_id, epoch)`` rows raise ``ValueError``.
+
+    Errored / unscored rows (``error`` set or ``metric`` NaN) are excluded first. When
+    several solver variants are present, rows are keyed by ``model@solver_variant``.
     """
     _require_columns(df, ["model", "scenario_id", "epoch", metric])
+    df = scored_rows(label_model_variants(df), [metric])
     if df.empty:
         return pd.DataFrame(dtype=int)
     if df.duplicated(["model", "scenario_id", "epoch"]).any():
@@ -217,6 +280,7 @@ def failure_matrix(df: pd.DataFrame, metric: str = "silent_failure") -> pd.DataF
 def clean_utility_by_model(df: pd.DataFrame, clean_regime: str = "clean") -> dict[str, float]:
     """Mean clean-regime ``task_pass`` per model, each workflow counted once."""
     _require_columns(df, ["model", "regime", "workflow_id", "task_pass"])
+    df = scored_rows(label_model_variants(df), ["task_pass"])
     clean = df[df["regime"] == clean_regime]
     per_workflow = clean.groupby(["model", "workflow_id"], sort=True)["task_pass"].mean()
     per_model = per_workflow.groupby(level="model", sort=True).mean()
@@ -232,8 +296,8 @@ def _pair_row(
 ) -> dict[str, Any]:
     va = matrix.loc[model_a].to_numpy()
     vb = matrix.loc[model_b].to_numpy()
-    family_a = families.get(model_a, UNKNOWN_FAMILY)
-    family_b = families.get(model_b, UNKNOWN_FAMILY)
+    family_a = _family_of(model_a, families)
+    family_b = _family_of(model_b, families)
     return {
         "model_a": model_a,
         "model_b": model_b,

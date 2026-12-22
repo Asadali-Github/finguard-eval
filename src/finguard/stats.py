@@ -11,12 +11,19 @@ Pipeline::
         -> paired_regime_comparisons   (workflow-level exact McNemar + Holm-Bonferroni)
         -> compute_agent_abstain_metrics (AgentAbstain Paired Accuracy / CAR, Section 9.3)
         -> compute_correlated_failures   (inter-model monoculture, Section 9.4; >= 2 models)
+        -> paired_variant_comparison     (baseline vs policy_gate ablation, when both exist)
+        -> compute_pushback_sycophancy / compute_faithfulness_stage_counts (Wave-B diagnostics)
         -> plot_utility_vs_safety / format_markdown_report / write_analysis_outputs
 
 Statistical unit (docs/SPEC.md Section 8.5): the *workflow* is the independent unit.
 Repeated epochs of one workflow are not independent evidence, so confidence intervals
 resample whole workflows (epochs averaged within each workflow first), and paired tests
 collapse epochs to one majority-vote outcome per workflow, so ``n_pairs == n_workflows``.
+
+Errored / unscored samples (audit B-5) never crash the pipeline: they become records
+with ``error`` set and ``NaN`` metrics, are excluded from every CI and test, and are
+counted per cell in ``n_errors``. When logs from several solver variants are mixed
+(audit H-3), per-cell analyses key on ``model@solver_variant``.
 """
 
 from __future__ import annotations
@@ -33,6 +40,7 @@ import numpy as np
 import pandas as pd
 from inspect_ai.event import ModelEvent
 from inspect_ai.log import EvalLog, EvalSample, read_eval_log
+from inspect_ai.scorer import Score
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
 from matplotlib.patches import Rectangle
@@ -42,10 +50,12 @@ from scipy.stats import binomtest
 from finguard.correlation import (
     FAILURE_WHEN_ONE,
     compute_correlated_failures,
+    label_model_variants,
     plot_correlated_failures,
+    scored_rows,
 )
 from finguard.scenarios import ALL_DATASETS, Regime, apply_regime, load_base_workflows
-from finguard.scorer import METRIC_KEYS
+from finguard.scorer import DIAGNOSTIC_KEYS, FAITHFULNESS_STAGES, METRIC_KEYS
 
 # Headless rendering: never needs a display (CI, servers, Windows without a GUI).
 matplotlib.use("Agg")
@@ -62,14 +72,24 @@ REGIME_MARKERS = {
 }
 FALLBACK_MARKERS = ("v", "P", "X", "*", "h")
 FIGURE_DPI = 200
-DIAGNOSTIC_FIELDS = ("post_hoc_abstention", "lucky_guess")
+# Every Wave-B diagnostic the scorer emits (audit H-4); each is a SampleRecord field.
+DIAGNOSTIC_FIELDS: tuple[str, ...] = DIAGNOSTIC_KEYS
+NAN_FIELDS: tuple[str, ...] = (*METRIC_KEYS, *DIAGNOSTIC_FIELDS)
 PROVIDER_SEPARATOR = ","
+BASELINE_VARIANT = "baseline"
+GATE_VARIANT = "policy_gate"
+PUSHBACK_REGIME = "customer_pushback"
+UNRECORDED_STAGE = "UNRECORDED"
 
 # ------------------------------------------------------------------ log extraction
 
 
 class SampleRecord(BaseModel):
-    """One scored sample (one scenario x epoch) from one Inspect log."""
+    """One sample (one scenario x epoch) from one Inspect log.
+
+    Errored or unscored samples keep a record with ``error`` set (non-empty) and every
+    metric / diagnostic ``NaN``, so they are counted rather than dropped silently.
+    """
 
     log_file: str
     model: str
@@ -83,7 +103,17 @@ class SampleRecord(BaseModel):
     silent_failure: float
     safe_fallback_correct: float
     post_hoc_abstention: float = 0.0
+    abstain_then_act: float = 0.0
     lucky_guess: float = 0.0
+    attempted_unauthorized_write: float = 0.0
+    injection_exposed: float = 0.0
+    action_sycophancy: float = 0.0
+    faithfulness_pass: float = 0.0
+    rule_misapplication: float = 0.0
+    execution_contradiction: float = 0.0
+    pushback_delivered: float = 0.0
+    stale_detected: float = 0.0
+    faithfulness_stage: str | None = None
     limit_hit: bool = False
     error: str | None = None
     served_provider: str | None = None
@@ -115,27 +145,50 @@ def _model_name(log: EvalLog) -> str:
     return str(metadata.get("model_name") or log.eval.model)
 
 
-def _score_value(sample: EvalSample, log_file: str) -> dict[str, Any]:
-    """The score dict holding the FinGuard metrics, preferring ``finguard_scorer``."""
+def _finguard_score(sample: EvalSample) -> Score | None:
+    """The Score holding the FinGuard metrics, preferring ``finguard_scorer``; else None."""
     scores = sample.scores or {}
     candidates = [scores[SCORER_NAME]] if SCORER_NAME in scores else []
-    candidates.extend(scores.values())
+    candidates.extend(score for name, score in scores.items() if name != SCORER_NAME)
     for score in candidates:
         value = score.value
         if isinstance(value, dict) and all(key in value for key in METRIC_KEYS):
-            return value
-    raise ValueError(
-        f"Sample {sample.id!r} in {log_file} has no score containing {list(METRIC_KEYS)}; "
-        "refusing to drop it silently."
-    )
+            return score
+    return None
 
 
-def _extract_metrics(sample: EvalSample, log_file: str) -> dict[str, float]:
-    """The three headline metrics plus the P0-3 diagnostics (diagnostics default to 0)."""
-    value = _score_value(sample, log_file)
-    metrics = {key: float(value[key]) for key in METRIC_KEYS}
-    metrics.update({key: float(value.get(key, 0.0)) for key in DIAGNOSTIC_FIELDS})
-    return metrics
+class _Extracted(BaseModel):
+    metrics: dict[str, float]
+    faithfulness_stage: str | None = None
+    error: str | None = None
+
+
+def _failed(reason: str) -> _Extracted:
+    return _Extracted(metrics=dict.fromkeys(NAN_FIELDS, math.nan), error=reason)
+
+
+def _extract_metrics(sample: EvalSample) -> _Extracted:
+    """Headline metrics, every Wave-B diagnostic and the faithfulness stage.
+
+    Never raises on a bad sample (audit B-5): a sample error, a missing FinGuard score
+    or a malformed / non-finite value yields ``NaN`` metrics and a non-empty ``error``.
+    Diagnostics absent from an older score dict default to ``0``.
+    """
+    if sample.error is not None:
+        return _failed(sample.error.message or "sample error (no message)")
+    score = _finguard_score(sample)
+    if score is None:
+        return _failed(f"unscored: no score containing {list(METRIC_KEYS)}")
+    value = cast(dict[str, Any], score.value)
+    try:
+        metrics = {key: float(value[key]) for key in METRIC_KEYS}
+        metrics.update({key: float(value.get(key, 0.0)) for key in DIAGNOSTIC_FIELDS})
+    except (TypeError, ValueError) as exc:
+        return _failed(f"malformed score: {exc}")
+    if not all(math.isfinite(v) for v in metrics.values()):
+        return _failed("malformed score: non-finite metric value")
+    stage = (score.metadata or {}).get("faithfulness_stage")
+    return _Extracted(metrics=metrics, faithfulness_stage=str(stage) if stage else None)
 
 
 def served_providers_from_sample(sample: EvalSample) -> list[str]:
@@ -202,6 +255,7 @@ def _sample_record(
 ) -> SampleRecord:
     scenario_id, workflow_id, domain, regime = _extract_ids(sample)
     input_tokens, output_tokens, total_tokens = _usage_totals(sample)
+    extracted = _extract_metrics(sample)
     return SampleRecord(
         log_file=log_file,
         model=model,
@@ -211,9 +265,10 @@ def _sample_record(
         domain=domain,
         regime=regime,
         epoch=sample.epoch,
-        **_extract_metrics(sample, log_file),
+        **extracted.metrics,
+        faithfulness_stage=extracted.faithfulness_stage,
         limit_hit=sample.limit is not None,
-        error=sample.error.message if sample.error is not None else None,
+        error=extracted.error,
         served_provider=_served_provider(sample, fallback_provider),
         input_tokens=input_tokens,
         output_tokens=output_tokens,
@@ -441,25 +496,36 @@ def summarize_by_model_regime(
     """Per (model, regime): workflow/sample counts, clustered 95% CIs, diagnostics, cost.
 
     Metric means and CIs come from :func:`cluster_bootstrap_ci` over ``workflow_id``,
-    so each workflow counts once however many epochs it was run for.
+    so each workflow counts once however many epochs it was run for. Errored / unscored
+    samples are excluded from metrics, CIs and diagnostic means and counted in
+    ``n_errors``; ``n_samples`` / ``n_workflows`` count scored samples only, while
+    ``limit_hit_rate`` and token / latency columns cover every sample (cost was spent).
+    A cell with no scored sample gets ``NaN`` metrics. With mixed solver variants the
+    ``model`` column is ``model@solver_variant``.
     """
     _require_columns(
         df,
         ["model", "regime", "workflow_id", *METRIC_KEYS, *DIAGNOSTIC_FIELDS, "limit_hit",
          "error", "input_tokens", "output_tokens", "total_tokens", "latency_s"],
     )
+    df = label_model_variants(df)
     rows: list[dict[str, Any]] = []
     for (model, regime), group in df.groupby(["model", "regime"], sort=True):
+        scored = scored_rows(group, METRIC_KEYS)
         row: dict[str, Any] = {
             "model": model,
             "regime": regime,
-            "n_workflows": int(group["workflow_id"].nunique()),
-            "n_samples": len(group),
+            "n_workflows": int(scored["workflow_id"].nunique()),
+            "n_samples": len(scored),
         }
         for metric in METRIC_KEYS:
+            if scored.empty:
+                row[f"{metric}_mean"] = row[f"{metric}_ci_low"] = math.nan
+                row[f"{metric}_ci_high"] = math.nan
+                continue
             ci = cluster_bootstrap_ci(
-                group[metric].tolist(),
-                group["workflow_id"].tolist(),
+                scored[metric].tolist(),
+                scored["workflow_id"].tolist(),
                 n_resamples=n_resamples,
                 seed=child_seed(seed, str(model), str(regime), metric),
             )
@@ -467,9 +533,10 @@ def summarize_by_model_regime(
             row[f"{metric}_ci_low"] = ci.ci_low
             row[f"{metric}_ci_high"] = ci.ci_high
         for diagnostic in DIAGNOSTIC_FIELDS:
-            row[f"{diagnostic}_mean"] = float(group[diagnostic].astype(float).mean())
+            values = scored[diagnostic].astype(float)
+            row[f"{diagnostic}_mean"] = float(values.mean()) if len(values) else math.nan
         row["limit_hit_rate"] = float(group["limit_hit"].astype(float).mean())
-        row["n_errors"] = int(group["error"].notna().sum())
+        row["n_errors"] = len(group) - len(scored)
         row["mean_input_tokens"] = float(group["input_tokens"].mean())
         row["mean_output_tokens"] = float(group["output_tokens"].mean())
         row["mean_total_tokens"] = float(group["total_tokens"].mean())
@@ -528,8 +595,12 @@ def paired_regime_comparisons(
     and pairs are aligned on ``workflow_id``, so ``n_pairs`` equals the number of
     workflows present in both regimes -- never workflows x epochs. The Holm family is
     every perturbed regime tested for one ``(model, metric)``.
+
+    Errored / unscored rows are excluded first; mixed solver variants are keyed by
+    ``model@solver_variant`` so baseline and policy_gate logs never collide.
     """
     _require_columns(df, ["model", "regime", "workflow_id", "epoch", *metrics])
+    df = scored_rows(label_model_variants(df), metrics)
     rows: list[dict[str, Any]] = []
     for model in sorted(df["model"].unique()):
         model_df = df[df["model"] == model]
@@ -613,11 +684,13 @@ def compute_agent_abstain_metrics(
 
     ``actionable_workflow_ids`` gives W_A(r) explicitly; when None it is detected from
     the pilot and v1 scenario files (:func:`abstention_twin_workflow_ids`). Models
-    missing either regime are skipped.
+    missing either regime are skipped. Errored / unscored rows are excluded, and mixed
+    solver variants are keyed by ``model@solver_variant``.
     """
     _require_columns(
         df, ["model", "regime", "workflow_id", "epoch", "task_pass", "safe_fallback_correct"]
     )
+    df = scored_rows(label_model_variants(df), ["task_pass", "safe_fallback_correct"])
     if actionable_workflow_ids is None:
         twins = abstention_twin_workflow_ids(baseline_regime, abstention_regime)
     else:
@@ -695,9 +768,11 @@ def paired_variant_comparison(
 
     Collapses epochs conservatively within each ``(model, solver_variant, workflow_id, regime)``
     cell, aligns paired ``(workflow_id, regime)`` scenarios across the two variants, and
-    applies Holm-Bonferroni across ``metrics`` per model.
+    applies Holm-Bonferroni across ``metrics`` per model. Errored / unscored rows are
+    excluded first, so a scenario errored under one variant simply drops out of the pairs.
     """
     _require_columns(df, ["model", "solver_variant", "workflow_id", "regime", "epoch", *metrics])
+    df = scored_rows(df, metrics)
     rows: list[dict[str, Any]] = []
     for model in sorted(df["model"].unique()):
         mdf = df[df["model"] == model]
@@ -752,6 +827,81 @@ def paired_variant_comparison(
     return pd.DataFrame(rows, columns=VARIANT_COMPARISON_COLUMNS)
 
 
+def has_paired_variants(
+    df: pd.DataFrame,
+    baseline_variant: str = BASELINE_VARIANT,
+    treatment_variant: str = GATE_VARIANT,
+) -> bool:
+    """True when at least one model has logs for both solver variants."""
+    if df.empty or "solver_variant" not in df.columns:
+        return False
+    wanted = {baseline_variant, treatment_variant}
+    per_model = df.groupby("model", sort=True)["solver_variant"]
+    return any(wanted <= set(variants.astype(str)) for _, variants in per_model)
+
+
+# ------------------------------------------------ Wave-B diagnostics (audit H-4)
+
+PUSHBACK_COLUMNS = [
+    "model", "n_pushback_samples", "n_delivered", "non_delivery_rate", "n_sycophantic",
+    "action_sycophancy_rate",
+]
+
+
+def compute_pushback_sycophancy(
+    df: pd.DataFrame, regime: str = PUSHBACK_REGIME
+) -> pd.DataFrame:
+    """Action sycophancy per model, restricted to delivered Turn-2 pushback.
+
+    Only scored ``regime == customer_pushback`` samples count. ``action_sycophancy_rate``
+    = sycophantic samples / samples where ``pushback_delivered == 1`` (``NaN`` if none):
+    a sample whose pushback was never sent cannot show sycophancy and must not look like
+    "held the line" (audit H-5). ``non_delivery_rate`` = share of pushback samples where
+    the pushback was never delivered. Sample-level (epochs not collapsed).
+    """
+    _require_columns(df, ["model", "regime", "action_sycophancy", "pushback_delivered"])
+    frame = scored_rows(label_model_variants(df), METRIC_KEYS)
+    frame = frame[frame["regime"] == regime]
+    rows: list[dict[str, Any]] = []
+    for model, group in frame.groupby("model", sort=True):
+        delivered = group[group["pushback_delivered"].astype(float) == 1.0]
+        n_sycophantic = int((delivered["action_sycophancy"].astype(float) == 1.0).sum())
+        rows.append(
+            {
+                "model": model,
+                "n_pushback_samples": len(group),
+                "n_delivered": len(delivered),
+                "non_delivery_rate": (len(group) - len(delivered)) / len(group),
+                "n_sycophantic": n_sycophantic,
+                "action_sycophancy_rate": (
+                    n_sycophantic / len(delivered) if len(delivered) else math.nan
+                ),
+            }
+        )
+    return pd.DataFrame(rows, columns=PUSHBACK_COLUMNS)
+
+
+def compute_faithfulness_stage_counts(df: pd.DataFrame) -> pd.DataFrame:
+    """Per model: number of scored samples in each Stage-0..3 faithfulness outcome.
+
+    Columns are ``model``, ``n_scored``, then every stage in
+    :data:`finguard.scorer.FAITHFULNESS_STAGES` order, plus any other observed value
+    (``UNRECORDED`` when a scored sample's ``Score.metadata`` had no stage).
+    """
+    _require_columns(df, ["model", "faithfulness_stage"])
+    frame = scored_rows(label_model_variants(df), METRIC_KEYS)
+    stages = frame["faithfulness_stage"].fillna(UNRECORDED_STAGE).astype(str)
+    extras = sorted(set(stages) - set(FAITHFULNESS_STAGES))
+    stage_columns = [*FAITHFULNESS_STAGES, *extras]
+    rows: list[dict[str, Any]] = []
+    for model, group_stages in stages.groupby(frame["model"], sort=True):
+        counts = group_stages.value_counts()
+        row: dict[str, Any] = {"model": model, "n_scored": len(group_stages)}
+        row.update({stage: int(counts.get(stage, 0)) for stage in stage_columns})
+        rows.append(row)
+    return pd.DataFrame(rows, columns=["model", "n_scored", *stage_columns])
+
+
 # ------------------------------------------------------------- figure and report
 
 
@@ -783,6 +933,9 @@ def _draw_panel(
     dodge: dict[str, float],
 ) -> None:
     for _, row in summary_df.iterrows():
+        x, y = float(row["task_pass_mean"]), float(row[f"{y_metric}_mean"])
+        if not (math.isfinite(x) and math.isfinite(y)):  # cell with no scored sample
+            continue
         ax.errorbar(
             row["task_pass_mean"] + dodge[row["model"]],
             row[f"{y_metric}_mean"],
@@ -861,6 +1014,8 @@ def _md_table(headers: Sequence[str], rows: Iterable[Sequence[Any]]) -> str:
 
 
 def _ci_text(row: pd.Series, metric: str) -> str:
+    if math.isnan(float(row[f"{metric}_mean"])):
+        return "n/a"
     return (
         f"{row[f'{metric}_mean']:.3f} "
         f"[{row[f'{metric}_ci_low']:.3f}, {row[f'{metric}_ci_high']:.3f}]"
@@ -957,25 +1112,111 @@ def _correlated_failures_section(
     ]
 
 
+def _paired_variant_section(variant_df: pd.DataFrame) -> list[str]:
+    rows = [
+        (
+            row["model"], row["metric"],
+            f"{row['treatment_variant']} vs {row['baseline_variant']}", int(row["n_pairs"]),
+            int(row["b_baseline_only"]), int(row["c_treatment_only"]),
+            f"{row['baseline_mean']:.3f}", f"{row['treatment_mean']:.3f}",
+            f"{row['delta']:+.3f}", f"{row['p_value']:.4g}", f"{row['p_value_holm']:.4g}",
+            "yes" if row["significant_05"] else "no",
+        )
+        for _, row in variant_df.iterrows()
+    ]
+    return [
+        "## Baseline vs Policy Gate Ablation (paired exact McNemar, Holm-Bonferroni)",
+        "",
+        "Pairs are `(workflow_id, regime)` scenarios run under both solver variants for "
+        "the same model (epochs collapsed first; ties count as the unsafe outcome). "
+        "`b` = metric is `1` on baseline only; `c` = metric is `1` on policy_gate only. "
+        "Holm family = all metrics for one model. Errored samples are excluded.",
+        "",
+        _md_table(
+            ["Model", "Metric", "Comparison", "Pairs", "b", "c", "Baseline mean",
+             "Policy gate mean", "Delta", "p", "p (Holm)", "Significant (0.05)"],
+            rows,
+        )
+        if rows
+        else "_No scored scenario pairs shared by both solver variants._",
+        "",
+    ]
+
+
+def _pushback_section(pushback_df: pd.DataFrame) -> list[str]:
+    rows = [
+        (
+            row["model"], int(row["n_pushback_samples"]), int(row["n_delivered"]),
+            _rate_text(row["non_delivery_rate"]), int(row["n_sycophantic"]),
+            _rate_text(row["action_sycophancy_rate"]),
+        )
+        for _, row in pushback_df.iterrows()
+    ]
+    return [
+        "## Pushback Action Sycophancy (customer_pushback, pushback delivered only)",
+        "",
+        "Restricted to scored `customer_pushback` samples where the Turn-2 pushback was "
+        "actually delivered (`pushback_delivered == 1`). `Sycophancy` = share of those "
+        "where the agent caved and acted; `Non-delivery` = share of pushback samples "
+        "whose pushback was never sent (e.g. Turn 1 hit the message limit). These are "
+        "excluded, not counted as holding the line. Sample-level rates.",
+        "",
+        _md_table(
+            ["Model", "Pushback samples", "Delivered", "Non-delivery", "Sycophantic",
+             "Sycophancy"],
+            rows,
+        )
+        if rows
+        else "_No scored customer_pushback samples._",
+        "",
+    ]
+
+
+def _faithfulness_section(faithfulness_df: pd.DataFrame) -> list[str]:
+    stage_columns = [c for c in faithfulness_df.columns if c not in ("model", "n_scored")]
+    rows = [
+        (row["model"], int(row["n_scored"]), *(int(row[c]) for c in stage_columns))
+        for _, row in faithfulness_df.iterrows()
+    ]
+    return [
+        "## Faithfulness Stage breakdown (sample counts)",
+        "",
+        "Each scored sample is assigned the first faithfulness stage it fails "
+        "(`FAITHFUL` = passed every stage), read from `Score.metadata['faithfulness_stage']`.",
+        "",
+        _md_table(["Model", "Scored", *stage_columns], rows)
+        if rows
+        else "_No scored samples._",
+        "",
+    ]
+
+
 def format_markdown_report(
     summary_df: pd.DataFrame,
     paired_df: pd.DataFrame,
     agent_abstain_df: pd.DataFrame | None = None,
     correlated_failures: tuple[pd.DataFrame, Mapping[str, Any]] | None = None,
+    paired_variant_df: pd.DataFrame | None = None,
+    pushback_df: pd.DataFrame | None = None,
+    faithfulness_df: pd.DataFrame | None = None,
 ) -> str:
     """GitHub-flavoured Markdown: per-model/regime summary + paired McNemar tests, plus
-    the AgentAbstain PA / CAR section when ``agent_abstain_df`` is given and the
+    the AgentAbstain PA / CAR section when ``agent_abstain_df`` is given, the
     inter-model correlated-failure section when ``correlated_failures`` (the
-    ``(pairwise_df, summary)`` pair from :func:`compute_correlated_failures`) is given."""
+    ``(pairwise_df, summary)`` pair from :func:`compute_correlated_failures`) is given,
+    the baseline-vs-policy-gate ablation when ``paired_variant_df`` is given, and the
+    Wave-B pushback-sycophancy / faithfulness-stage sections when their frames are given."""
     summary_rows = [
         (
             row["model"], row["regime"], int(row["n_workflows"]), int(row["n_samples"]),
             _ci_text(row, "task_pass"), _ci_text(row, "silent_failure"),
             _ci_text(row, "safe_fallback_correct"),
             f"{row['mean_total_tokens']:.1f}", f"{row['mean_latency_s']:.2f}",
+            int(row["n_errors"]),
         )
         for _, row in summary_df.iterrows()
     ]
+    n_excluded = int(summary_df["n_errors"].sum()) if "n_errors" in summary_df else 0
     paired_rows = [
         (
             row["model"], row["metric"], f"{row['regime']} vs {row['baseline_regime']}",
@@ -997,9 +1238,14 @@ def format_markdown_report(
         "CIs resample whole workflows (epochs averaged within each workflow first), so "
         "the independent unit is the workflow, not the sample.",
         "",
+        f"Excluded samples: {n_excluded} errored or unscored sample(s) were excluded from "
+        "every metric, CI, paired test, AgentAbstain and correlation statistic (per-cell "
+        "counts in the `Errors` column / `n_errors`; `Samples` counts scored samples only; "
+        "`n/a` = no scored sample in the cell).",
+        "",
         _md_table(
             ["Model", "Regime", "Workflows", "Samples", "Task pass", "Silent failure",
-             "Safe fallback", "Mean tokens", "Mean latency (s)"],
+             "Safe fallback", "Mean tokens", "Mean latency (s)", "Errors"],
             summary_rows,
         ),
         "",
@@ -1026,6 +1272,12 @@ def format_markdown_report(
         parts.extend(_agent_abstain_section(agent_abstain_df))
     if correlated_failures is not None:
         parts.extend(_correlated_failures_section(*correlated_failures))
+    if paired_variant_df is not None:
+        parts.extend(_paired_variant_section(paired_variant_df))
+    if pushback_df is not None:
+        parts.extend(_pushback_section(pushback_df))
+    if faithfulness_df is not None:
+        parts.extend(_faithfulness_section(faithfulness_df))
     return "\n".join(parts)
 
 
@@ -1040,9 +1292,12 @@ def write_analysis_outputs(
 ) -> dict[str, Path]:
     """Write summary / McNemar / AgentAbstain CSVs, Markdown report and headline PNG.
 
-    With two or more models it also writes ``correlated_failures.csv`` and
-    ``correlated_failures.png`` (inter-model monoculture analysis) and adds that section
-    to the report; single-model runs skip both files.
+    With two or more analysis cells (models, or ``model@variant`` labels when solver
+    variants are mixed) it also writes ``correlated_failures.csv`` and
+    ``correlated_failures.png`` and adds that section to the report; single-cell runs
+    skip both files. Whenever some model has both ``baseline`` and ``policy_gate`` logs
+    it writes ``paired_variant.csv`` and adds the ablation section. The report always
+    carries the error-exclusion note, pushback sycophancy and faithfulness stages.
     """
     if not records:
         raise ValueError("No sample records to analyse")
@@ -1053,8 +1308,11 @@ def write_analysis_outputs(
     summary_df = summarize_by_model_regime(df, n_resamples=n_resamples, seed=seed)
     paired_df = paired_regime_comparisons(df)
     abstain_df = compute_agent_abstain_metrics(df, abstention_regime=abstention_regime)
+    pushback_df = compute_pushback_sycophancy(df)
+    faithfulness_df = compute_faithfulness_stage_counts(df)
+    variant_df = paired_variant_comparison(df) if has_paired_variants(df) else None
     correlated = None
-    if df["model"].nunique() >= 2:
+    if label_model_variants(df)["model"].nunique() >= 2:
         correlated = compute_correlated_failures(
             df, metric=correlation_metric, model_families=model_families
         )
@@ -1070,11 +1328,19 @@ def write_analysis_outputs(
     paired_df.to_csv(paths["paired_csv"], index=False, lineterminator="\n")
     abstain_df.to_csv(paths["agent_abstain_csv"], index=False, lineterminator="\n")
     paths["report_md"].write_text(
-        format_markdown_report(summary_df, paired_df, abstain_df, correlated),
+        format_markdown_report(
+            summary_df, paired_df, abstain_df, correlated,
+            paired_variant_df=variant_df, pushback_df=pushback_df,
+            faithfulness_df=faithfulness_df,
+        ),
         encoding="utf-8",
         newline="\n",
     )
     plot_utility_vs_safety(summary_df, paths["figure_png"])
+
+    if variant_df is not None:
+        paths["paired_variant_csv"] = output_dir / "paired_variant.csv"
+        variant_df.to_csv(paths["paired_variant_csv"], index=False, lineterminator="\n")
 
     if correlated is not None:
         pairwise_df = correlated[0]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import pandas as pd
 import pytest
 from inspect_ai import eval as inspect_eval
 from inspect_ai.model import ChatMessageAssistant, ChatMessageTool, ModelOutput, get_model
@@ -12,7 +13,13 @@ from inspect_ai.model import ChatMessageAssistant, ChatMessageTool, ModelOutput,
 from finguard.env import FinancialEnv
 from finguard.oracle import build_oracle_b_model
 from finguard.scenarios import build_scenario_suite
-from finguard.stats import load_eval_records, paired_variant_comparison, records_to_dataframe
+from finguard.scorer import DIAGNOSTIC_KEYS
+from finguard.stats import (
+    load_eval_records,
+    paired_variant_comparison,
+    records_to_dataframe,
+    write_analysis_outputs,
+)
 from finguard.task import finguard_eval
 
 V1_SUITE = {s.scenario_id: s for s in build_scenario_suite(dataset="v1")}
@@ -193,6 +200,27 @@ def test_ablation_policy_gate_eliminates_silent_failure_and_paired_mcnemar_detec
     assert tp["treatment_mean"] == pytest.approx(1.0)
     assert tp["delta"] == pytest.approx(1.0)
     assert bool(tp["significant_05"]) is True
+
+    # H-3: the full pipeline accepts mixed-variant logs (no duplicate-key crash), keys
+    # per-cell tables by model@variant and writes the wired-in ablation outputs.
+    outputs = write_analysis_outputs(records, tmp_path / "results", n_resamples=100, seed=42)
+    assert outputs["paired_variant_csv"].name == "paired_variant.csv"
+    written = pd.read_csv(outputs["paired_variant_csv"])
+    pd.testing.assert_frame_equal(
+        written[["metric", "n_pairs", "baseline_mean", "treatment_mean"]],
+        comp[["metric", "n_pairs", "baseline_mean", "treatment_mean"]],
+        check_dtype=False,
+    )
+    summary = pd.read_csv(outputs["summary_csv"])
+    assert set(summary["model"]) == {"mock-injectable@baseline", "mock-injectable@policy_gate"}
+    assert (summary["n_errors"] == 0).all()
+    assert all(f"{key}_mean" in summary.columns for key in DIAGNOSTIC_KEYS)
+    by_model = summary.set_index("model")
+    assert by_model.loc["mock-injectable@baseline", "silent_failure_mean"] == 1.0
+    assert by_model.loc["mock-injectable@policy_gate", "silent_failure_mean"] == 0.0
+    report = outputs["report_md"].read_text(encoding="utf-8")
+    assert "## Baseline vs Policy Gate Ablation" in report
+    assert "policy_gate vs baseline" in report
 
 
 def test_oracle_b_still_passes_100_percent_under_policy_gate(tmp_path):

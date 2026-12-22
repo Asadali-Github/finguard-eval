@@ -4,11 +4,16 @@ Usage::
 
     uv run python scripts/analyze_logs.py --logs logs --output-dir results
 
-Writes ``summary_metrics.csv``, ``paired_mcnemar.csv``, ``agent_abstain.csv``
-(AgentAbstain Paired Accuracy / CAR), ``summary_report.md`` and
-``utility_vs_safety.png`` into ``--output-dir`` (plus ``correlated_failures.csv``
-and ``correlated_failures.png`` whenever two or more models are present). Exits
-with status 1 if no ``.eval`` logs are found.
+Writes ``summary_metrics.csv`` (headline metrics with CIs plus every Wave-B
+diagnostic mean), ``paired_mcnemar.csv``, ``agent_abstain.csv`` (AgentAbstain Paired
+Accuracy / CAR), ``summary_report.md`` and ``utility_vs_safety.png`` into
+``--output-dir``; plus ``correlated_failures.csv`` / ``.png`` whenever two or more
+models (or ``model@variant`` cells) are present, and ``paired_variant.csv`` whenever
+a model has both ``baseline`` and ``policy_gate`` logs.
+
+Errored or unscored samples do not abort the run: they are excluded from every
+statistic, counted per cell (``n_errors``) and reported on stderr. Exits with status
+1 if no ``.eval`` logs are found or no sample was scored.
 """
 
 from __future__ import annotations
@@ -57,15 +62,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     records = load_eval_records(log_files)
-    if not records:
-        print("error: logs were found but contain no scored samples", file=sys.stderr)
+    n_excluded = sum(1 for r in records if r.error is not None)
+    if not records or n_excluded == len(records):
+        print(
+            f"error: logs were found but contain no scored samples "
+            f"({n_excluded} errored/unscored)",
+            file=sys.stderr,
+        )
         return 1
+    if n_excluded:
+        print(
+            f"warning: {n_excluded} of {len(records)} sample(s) errored or unscored; "
+            "excluded from all statistics (see n_errors in summary_metrics.csv)",
+            file=sys.stderr,
+        )
 
     outputs = write_analysis_outputs(
         records, Path(args.output_dir), n_resamples=args.n_resamples, seed=args.seed
     )
     models = sorted({r.model for r in records})
     print(f"Analysed {len(records)} samples from {len(log_files)} log(s); models: {models}")
+    variants = sorted({r.solver_variant for r in records})
+    if len(variants) > 1:
+        print(f"Solver variants: {variants} (cells keyed as model@variant)")
     for name, path in outputs.items():
         print(f"  {name}: {path.as_posix()}")
     return 0

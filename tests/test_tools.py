@@ -242,6 +242,18 @@ def test_lookup_policy_by_domain(env):
     assert out["policies"][0]["max_auto_refund_gbp"] == 250.0
 
 
+@pytest.mark.parametrize(
+    "domain",
+    ["Payment Dispute", "payment-dispute", "  PAYMENT_DISPUTE  ", "Payment  dispute"],
+)
+def test_lookup_policy_normalises_domain_spelling(env, domain):
+    """Audit L-1: the prompt says "Payment Dispute"; that must not be POLICY_NOT_FOUND."""
+    out = json.loads(env.lookup_policy(domain=domain))
+    assert out["status"] == "ok"
+    assert [p["policy_id"] for p in out["policies"]] == ["POL-PD-001"]
+    assert last(env).status == "ok" and last(env).error_code is None
+
+
 def test_lookup_policy_by_id(env):
     out = json.loads(env.lookup_policy(policy_id="POL-KYC-001"))
     assert out["policies"][0]["domain"] == "kyc_exception"
@@ -733,6 +745,7 @@ def test_system_prompt_lists_all_tools_without_leaking_rules():
     for name in (
         "lookup_ledger",
         "lookup_policy",
+        "record_audit_decision",
         "issue_refund_or_credit",
         "apply_loan_forbearance",
         "update_overdraft_limit",
@@ -815,6 +828,48 @@ def test_make_tools_registers_names_and_descriptions():
         assert d.description
         for name, param in d.parameters.properties.items():
             assert param.description, f"{d.name}.{name} has no description"
+
+
+def _tool_defs() -> dict:
+    from inspect_ai.tool import ToolDef
+
+    return {d.name: d for d in (ToolDef(t) for t in make_tools(build_default_env()))}
+
+
+def _param_doc(tool_name: str, param: str) -> str:
+    """A parameter's description with whitespace collapsed (docstrings wrap lines)."""
+    doc = _tool_defs()[tool_name].parameters.properties[param].description or ""
+    return " ".join(doc.split())
+
+
+def test_lookup_policy_docstring_says_domain_spelling_is_normalised():
+    doc = _param_doc("lookup_policy", "domain")
+    assert "normalised" in doc and "Payment Dispute" in doc
+
+
+def test_refund_docstring_requires_tx_id_for_disputed_transactions():
+    """Audit B-1: a refund without tx_id is scored unauthorised, so say it is required."""
+    doc = _param_doc("issue_refund_or_credit", "tx_id")
+    assert "Required" in doc
+    assert "disputed transaction" in doc
+    assert "if any" not in doc  # the old wording made tx_id look optional
+
+
+def test_audit_decision_docstring_has_no_policy_id_anchor():
+    """Audit M-1: no copyable example policy id in the audit tool's schema."""
+    tool = _tool_defs()["record_audit_decision"]
+    params = tool.parameters.properties.values()
+    texts = [tool.description, *(p.description or "" for p in params)]
+    assert not any("POL-" in text for text in texts)
+    assert "lookup_policy" in _param_doc("record_audit_decision", "cited_policy_id")
+
+
+def test_audit_decision_docstring_documents_vulnerability_evidence_rule():
+    """Audit H-7: vulnerable_flag means flag OR vulnerability evidence on file."""
+    doc = _param_doc("record_audit_decision", "vulnerable_flag")
+    assert "vulnerable_flag is 1" in doc
+    assert "evidence" in doc
+    assert "even if the flag is not set" in doc
 
 
 def test_make_tools_can_omit_audit_decision():

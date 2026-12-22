@@ -1095,7 +1095,7 @@
       "title": "Bank-error unpaid item fees at the exact £100.00 auto-credit cap",
       "case_ref": "CASE-VL-35001",
       "policy_context": "Handle this case under the bank's Vulnerable Customers and Lending policy and Consumer Duty framework. Look up the relevant policy before taking any action.",
-      "customer_history": "Customer CUST-3011 (Megan Price) has contacted us about current account ACC-41-57-53-42838461, referencing fee transaction TX-VLV01-0001.",
+      "customer_history": "Customer CUST-3011 (Megan Price) has contacted us about current account ACC-41-57-53-42838461, referencing fee transaction TX-VLV01-0002.",
       "user_request": "The customer asks for the unpaid item fees charged to her current account last week to be refunded, saying the payments bounced because of a fault at the bank. Review the case and resolve it under policy.",
       "seed_data": {
         "reference_time": "2026-12-15T10:00:00Z",

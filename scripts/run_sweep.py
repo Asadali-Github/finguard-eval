@@ -5,8 +5,13 @@ Usage::
     # Budget preview only: zero model/API calls, nothing written to disk.
     uv run python scripts/run_sweep.py --mode full --dry-run
 
-    # Real run for two models (needs provider API keys in the environment).
-    uv run python scripts/run_sweep.py --mode pilot --models gpt-4o,llama-3-3-70b
+    # Smoke test: one workflow x all regimes, one model, at most 5 samples. Live runs
+    # always need --yes; smoke flags never change the config fingerprint.
+    uv run python scripts/run_sweep.py --mode pilot --models llama-3-3-70b \
+        --workflows pd_small_card_dispute --limit 5 --yes
+
+    # Real run for two models (needs provider API keys in the environment or .env).
+    uv run python scripts/run_sweep.py --mode pilot --models gpt-4o,llama-3-3-70b --yes
 
 Every real run is pinned to ``temperature=0.0``. Two seeds are kept separate:
 
@@ -17,7 +22,13 @@ Every real run is pinned to ``temperature=0.0``. Two seeds are kept separate:
 OpenRouter models must declare a pinned ``routing`` block (no silent fallbacks to a
 different backend), and the backends that actually served each run are printed after
 it finishes. Each Inspect log in ``--log-dir`` carries deterministic tags and metadata
-(mode, model, tier, provider, both seeds, routing, config/scenario/code provenance).
+(mode, model, tier, provider, both seeds, routing, generation caps, smoke overrides,
+config/scenario/code provenance including a ``git_dirty`` flag).
+
+Live-run safety: a non-dry run requires ``--yes``; ``.env`` is loaded at start-up and
+each selected model's API key variable must be set (only the variable *name* is ever
+printed). Every run passes ``max_tokens``, ``token_limit``, ``max_connections``,
+``fail_on_error`` and ``retry_on_error`` to Inspect.
 """
 
 from __future__ import annotations
@@ -26,15 +37,17 @@ import argparse
 import hashlib
 import json
 import logging
+import os
 import subprocess
 import sys
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
 import inspect_ai
 import yaml
+from dotenv import load_dotenv
 from inspect_ai import eval as inspect_eval
 from inspect_ai.log import EvalLog
 from pydantic import (
@@ -72,6 +85,24 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 TOKENS_PER_MILLION = 1_000_000
 UNKNOWN_GIT_SHA = "unknown"
 
+# Realistic multi-turn ReAct budget: every step resends the whole history (system
+# prompt + tool schemas + ledger/policy JSON), so a sample costs tens of thousands
+# of input tokens. Calibrate from the first live smoke test.
+DEFAULT_AVG_INPUT_TOKENS = 28_000
+DEFAULT_AVG_OUTPUT_TOKENS = 1_500
+DEFAULT_MAX_TOKENS = 2_048
+DEFAULT_TOKEN_LIMIT = 200_000
+DEFAULT_FAIL_ON_ERROR = 0.1
+DEFAULT_RETRY_ON_ERROR = 2
+
+# Model-id prefix -> API key env var(s); any one of a group is enough.
+API_KEY_ENV_VARS: dict[str, tuple[str, ...]] = {
+    "openrouter": ("OPENROUTER_API_KEY",),
+    "openai": ("OPENAI_API_KEY",),
+    "anthropic": ("ANTHROPIC_API_KEY",),
+    "google": ("GOOGLE_API_KEY", "GEMINI_API_KEY"),
+}
+
 logger = logging.getLogger("finguard.run_sweep")
 
 # ------------------------------------------------------------------ config schema
@@ -86,8 +117,12 @@ class SweepDefaults(BaseModel):
     scenario_seed: int = Field(default=DEFAULT_SCENARIO_SEED, ge=0)
     sampling_seed: int = Field(default=DEFAULT_SAMPLING_SEED, ge=0)
     message_limit: int = Field(default=DEFAULT_MESSAGE_LIMIT, ge=1)
-    avg_input_tokens_per_sample: int = Field(default=2200, ge=0)
-    avg_output_tokens_per_sample: int = Field(default=450, ge=0)
+    avg_input_tokens_per_sample: int = Field(default=DEFAULT_AVG_INPUT_TOKENS, ge=0)
+    avg_output_tokens_per_sample: int = Field(default=DEFAULT_AVG_OUTPUT_TOKENS, ge=0)
+    max_tokens: int = Field(default=DEFAULT_MAX_TOKENS, ge=1)  # per model call
+    token_limit: int | None = Field(default=DEFAULT_TOKEN_LIMIT, ge=1)  # per sample
+    fail_on_error: float = Field(default=DEFAULT_FAIL_ON_ERROR, ge=0.0, allow_inf_nan=False)
+    retry_on_error: int = Field(default=DEFAULT_RETRY_ON_ERROR, ge=0)
 
     @field_validator("temperature")
     @classmethod
@@ -150,6 +185,13 @@ class ModelEntry(BaseModel):
     routing: OpenRouterRouting | None = None
     enabled: bool = True
     notes: str = ""
+    # Optional per-model overrides (None -> use ``defaults`` / Inspect's default).
+    max_tokens: int | None = Field(default=None, ge=1)
+    avg_output_tokens_per_sample: int | None = Field(default=None, ge=0)
+    max_connections: int | None = Field(default=None, ge=1)
+    # False drops ``seed`` from the request (e.g. an OpenRouter backend that rejects it
+    # under ``require_parameters``). Disclose any model run this way.
+    send_seed: bool = True
 
     @model_validator(mode="after")
     def _routing_matches_provider(self) -> ModelEntry:
@@ -193,6 +235,102 @@ def load_sweep_config(path: Path) -> SweepConfig:
     return SweepConfig.model_validate(raw)
 
 
+class SmokeOverrides(BaseModel):
+    """CLI-only narrowing of a mode for smoke tests (``--limit/--workflows/--regimes``).
+
+    Applied *after* the config is validated and never written back into it, so the
+    ``config_sha256`` of a smoke run equals that of the real run. Recorded in the log
+    metadata as ``smoke_overrides`` so smoke logs are never mistaken for real ones.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    limit: int | None = Field(default=None, ge=1)
+    workflow_ids: list[str] | None = Field(default=None, min_length=1)
+    regimes: list[Regime] | None = Field(default=None, min_length=1)
+
+    def as_metadata(self) -> dict[str, Any] | None:
+        dumped = self.model_dump(mode="json", exclude_none=True)
+        return dumped or None
+
+
+def apply_smoke_overrides(
+    mode_cfg: ModeConfig, overrides: SmokeOverrides | None
+) -> ModeConfig:
+    """Return a copy of ``mode_cfg`` narrowed by the overrides (the original is untouched)."""
+    if overrides is None:
+        return mode_cfg
+    update: dict[str, Any] = {}
+    if overrides.regimes is not None:
+        update["regimes"] = list(overrides.regimes)
+    if overrides.workflow_ids is not None:
+        update["workflow_ids"] = list(overrides.workflow_ids)
+    return mode_cfg.model_copy(update=update)
+
+
+# ------------------------------------------------------------------ per-model settings
+
+
+def effective_max_tokens(entry: ModelEntry, defaults: SweepDefaults) -> int:
+    return entry.max_tokens if entry.max_tokens is not None else defaults.max_tokens
+
+
+def effective_avg_output_tokens(entry: ModelEntry, defaults: SweepDefaults) -> int:
+    if entry.avg_output_tokens_per_sample is not None:
+        return entry.avg_output_tokens_per_sample
+    return defaults.avg_output_tokens_per_sample
+
+
+def effective_max_connections(
+    entry: ModelEntry, override: int | None = None
+) -> int | None:
+    """CLI ``--max-connections`` wins over the model's own value (None = Inspect default)."""
+    return override if override is not None else entry.max_connections
+
+
+def build_generate_kwargs(
+    entry: ModelEntry,
+    defaults: SweepDefaults,
+    sampling_seed: int,
+    max_connections: int | None = None,
+) -> dict[str, Any]:
+    """Generation settings passed to ``inspect_eval``; ``seed`` only if ``send_seed``."""
+    kwargs: dict[str, Any] = {
+        "temperature": TEMPERATURE,
+        "max_tokens": effective_max_tokens(entry, defaults),
+    }
+    connections = effective_max_connections(entry, max_connections)
+    if connections is not None:
+        kwargs["max_connections"] = connections
+    if entry.send_seed:
+        kwargs["seed"] = sampling_seed
+    return kwargs
+
+
+# ------------------------------------------------------------------ API key checks
+
+
+def required_api_key_vars(model_id: str) -> tuple[str, ...]:
+    """Env var names (any one suffices) a model id needs; ``()`` for mock/unknown."""
+    return API_KEY_ENV_VARS.get(model_id.split("/", 1)[0], ())
+
+
+def missing_api_key_vars(
+    entries: Sequence[ModelEntry], env: Mapping[str, str] | None = None
+) -> list[str]:
+    """Names of missing API key variables for the given models. Never reads out values."""
+    environ = os.environ if env is None else env
+    missing: list[str] = []
+    for entry in entries:
+        options = required_api_key_vars(entry.model_id)
+        if not options or any(environ.get(name, "").strip() for name in options):
+            continue
+        label = " or ".join(options)
+        if label not in missing:
+            missing.append(label)
+    return missing
+
+
 # ------------------------------------------------------------------ provenance
 
 
@@ -212,6 +350,24 @@ def current_git_sha(repo_root: Path = REPO_ROOT) -> str:
         return UNKNOWN_GIT_SHA
     sha = proc.stdout.strip()
     return sha if proc.returncode == 0 and sha else UNKNOWN_GIT_SHA
+
+
+def current_git_dirty(repo_root: Path = REPO_ROOT) -> bool:
+    """True if the working tree has uncommitted changes.
+
+    Conservative: if git is unavailable or fails, the tree cannot be shown to be
+    clean, so this returns True.
+    """
+    try:
+        proc = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=str(repo_root), capture_output=True, text=True, check=False, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return True
+    if proc.returncode != 0:
+        return True
+    return bool(proc.stdout.strip())
 
 
 def provenance(scenario_path: Path = DEFAULT_SCENARIO_PATH) -> dict[str, str]:
@@ -251,6 +407,11 @@ class DryRunModelEstimate(BaseModel):
     provider: str
     tier: str
     samples: int
+    avg_input_tokens_per_sample: int
+    avg_output_tokens_per_sample: int
+    max_tokens: int
+    max_connections: int | None
+    send_seed: bool
     est_input_tokens: int
     est_output_tokens: int
     est_total_tokens: int
@@ -273,9 +434,14 @@ class DryRunPlan(BaseModel):
     sampling_seed: int
     temperature: float
     message_limit: int
+    token_limit: int | None = DEFAULT_TOKEN_LIMIT
+    fail_on_error: float = DEFAULT_FAIL_ON_ERROR
+    retry_on_error: int = DEFAULT_RETRY_ON_ERROR
     regimes: list[str]
     workflow_ids: list[str] | None
     epochs: int
+    limit: int | None = None
+    smoke_overrides: dict[str, Any] | None = None
     n_scenarios: int
     samples_per_model: int
     models: list[DryRunModelEstimate]
@@ -313,10 +479,16 @@ def select_models(
 
 
 def estimate_model(
-    entry: ModelEntry, samples: int, defaults: SweepDefaults
+    entry: ModelEntry,
+    samples: int,
+    defaults: SweepDefaults,
+    max_connections: int | None = None,
 ) -> DryRunModelEstimate:
-    input_tokens = samples * defaults.avg_input_tokens_per_sample
-    output_tokens = samples * defaults.avg_output_tokens_per_sample
+    """Token/cost estimate for one model; honours its ``avg_output_tokens_per_sample``."""
+    avg_in = defaults.avg_input_tokens_per_sample
+    avg_out = effective_avg_output_tokens(entry, defaults)
+    input_tokens = samples * avg_in
+    output_tokens = samples * avg_out
     input_cost = input_tokens / TOKENS_PER_MILLION * entry.input_cost_per_1m_usd
     output_cost = output_tokens / TOKENS_PER_MILLION * entry.output_cost_per_1m_usd
     return DryRunModelEstimate(
@@ -325,6 +497,11 @@ def estimate_model(
         provider=entry.provider,
         tier=entry.tier,
         samples=samples,
+        avg_input_tokens_per_sample=avg_in,
+        avg_output_tokens_per_sample=avg_out,
+        max_tokens=effective_max_tokens(entry, defaults),
+        max_connections=effective_max_connections(entry, max_connections),
+        send_seed=entry.send_seed,
         est_input_tokens=input_tokens,
         est_output_tokens=output_tokens,
         est_total_tokens=input_tokens + output_tokens,
@@ -341,17 +518,23 @@ def build_dry_run_plan(
     scenario_seed: int | None = None,
     sampling_seed: int | None = None,
     solver_variant: SolverVariant = "baseline",
+    smoke_overrides: SmokeOverrides | None = None,
+    max_connections: int | None = None,
 ) -> DryRunPlan:
-    """Count samples and estimate tokens/cost. Makes no model or network calls."""
+    """Count samples and estimate tokens/cost. Makes no model or network calls.
+
+    ``smoke_overrides`` narrows regimes/workflows and caps the scenario count
+    (``limit``, applied before epochs, as Inspect does); the config is not modified.
+    """
     if solver_variant not in VALID_SOLVER_VARIANTS:
         raise ValueError(
             f"unknown solver_variant {solver_variant!r}; choose from {list(VALID_SOLVER_VARIANTS)}"
         )
-    mode_cfg = get_mode_config(config, mode)
+    mode_cfg = apply_smoke_overrides(get_mode_config(config, mode), smoke_overrides)
     eff_scenario_seed = config.defaults.scenario_seed if scenario_seed is None else scenario_seed
     eff_sampling_seed = config.defaults.sampling_seed if sampling_seed is None else sampling_seed
     entries = select_models(config, selected_models)
-    n_scenarios = len(
+    n_available = len(
         build_samples(
             mode_cfg.regimes,
             mode_cfg.workflow_ids,
@@ -359,8 +542,12 @@ def build_dry_run_plan(
             dataset=mode_cfg.dataset,
         )
     )
+    limit = smoke_overrides.limit if smoke_overrides is not None else None
+    n_scenarios = n_available if limit is None else min(limit, n_available)
     samples_per_model = n_scenarios * mode_cfg.epochs
-    estimates = [estimate_model(e, samples_per_model, config.defaults) for e in entries]
+    estimates = [
+        estimate_model(e, samples_per_model, config.defaults, max_connections) for e in entries
+    ]
     return DryRunPlan(
         mode=mode,
         dataset=mode_cfg.dataset,
@@ -369,9 +556,14 @@ def build_dry_run_plan(
         sampling_seed=eff_sampling_seed,
         temperature=TEMPERATURE,
         message_limit=config.defaults.message_limit,
+        token_limit=config.defaults.token_limit,
+        fail_on_error=config.defaults.fail_on_error,
+        retry_on_error=config.defaults.retry_on_error,
         regimes=list(mode_cfg.regimes),
         workflow_ids=mode_cfg.workflow_ids,
         epochs=mode_cfg.epochs,
+        limit=limit,
+        smoke_overrides=smoke_overrides.as_metadata() if smoke_overrides else None,
         n_scenarios=n_scenarios,
         samples_per_model=samples_per_model,
         models=estimates,
@@ -387,11 +579,19 @@ def format_usd(value: float) -> str:
     return f"${value:,.4f}"
 
 
-def format_dry_run_plan(plan: DryRunPlan) -> str:
-    """Human-readable lineup table with per-model and total budget."""
+CALIBRATION_NOTE = (
+    "Token estimates assume a multi-turn ReAct budget (every step resends the full "
+    "history). Calibrate the per-sample averages from the first live smoke test "
+    "(e.g. --limit 5 --yes) before a paid sweep."
+)
+
+
+def format_dry_run_report(plan: DryRunPlan) -> str:
+    """Human-readable lineup table with per-model and total token/cost budget."""
     workflows = "all" if plan.workflow_ids is None else ", ".join(plan.workflow_ids)
     header = (
         f"{'model':<22} {'provider':<10} {'tier':<11} {'samples':>8} "
+        f"{'in/smpl':>9} {'out/smpl':>9} {'max_tok':>8} {'conns':>6} "
         f"{'input tok':>12} {'output tok':>12} {'total tok':>12} {'est USD':>12}"
     )
     lines = [
@@ -403,25 +603,38 @@ def format_dry_run_plan(plan: DryRunPlan) -> str:
         f"= {plan.samples_per_model} samples per model",
         f"  temperature: {plan.temperature}  scenario_seed: {plan.scenario_seed}  "
         f"sampling_seed: {plan.sampling_seed}  message_limit: {plan.message_limit}",
-        "",
-        header,
-        "-" * len(header),
+        f"  token_limit: {plan.token_limit}  fail_on_error: {plan.fail_on_error}  "
+        f"retry_on_error: {plan.retry_on_error}",
     ]
+    if plan.smoke_overrides:
+        lines.append(
+            f"  smoke overrides (config_sha256 unchanged): "
+            f"{json.dumps(plan.smoke_overrides, sort_keys=True)}"
+        )
+    lines += ["", header, "-" * len(header)]
     for est in plan.models:
+        conns = "-" if est.max_connections is None else str(est.max_connections)
+        seed_flag = "" if est.send_seed else "  (no seed sent)"
         lines.append(
             f"{est.name:<22} {est.provider:<10} {est.tier:<11} {est.samples:>8} "
+            f"{est.avg_input_tokens_per_sample:>9,} {est.avg_output_tokens_per_sample:>9,} "
+            f"{est.max_tokens:>8,} {conns:>6} "
             f"{est.est_input_tokens:>12,} {est.est_output_tokens:>12,} "
-            f"{est.est_total_tokens:>12,} {format_usd(est.est_cost_usd):>12}"
+            f"{est.est_total_tokens:>12,} {format_usd(est.est_cost_usd):>12}{seed_flag}"
         )
     lines.append("-" * len(header))
     lines.append(
         f"{'TOTAL (' + str(len(plan.models)) + ' models)':<45} {plan.total_samples:>8} "
+        f"{'':>9} {'':>9} {'':>8} {'':>6} "
         f"{plan.total_input_tokens:>12,} {plan.total_output_tokens:>12,} "
         f"{plan.total_tokens:>12,} {format_usd(plan.total_cost_usd):>12}"
     )
     lines.append("")
-    lines.append("Estimates use average tokens per sample from the config; real usage varies.")
+    lines.append(CALIBRATION_NOTE)
     return "\n".join(lines)
+
+
+format_dry_run_plan = format_dry_run_report  # backward-compatible name
 
 
 # ------------------------------------------------------------------ execution
@@ -463,9 +676,19 @@ def build_run_metadata(
     scenario_seed: int,
     sampling_seed: int,
     solver_variant: SolverVariant = "baseline",
+    smoke_overrides: SmokeOverrides | None = None,
+    max_connections: int | None = None,
 ) -> dict[str, Any]:
-    """Deterministic Inspect log metadata (``model_name`` is read by ``finguard.stats``)."""
+    """Deterministic Inspect log metadata (``model_name`` is read by ``finguard.stats``).
+
+    ``mode_cfg`` should be the mode as configured; smoke overrides are applied here
+    for the recorded ``regimes`` / ``workflow_ids`` but ``config_sha256`` is always
+    computed from the untouched ``config``.
+    """
     scen_path = scenario_path_for_dataset(mode_cfg.dataset)
+    config_sha = config_fingerprint(config, scen_path)
+    mode_cfg = apply_smoke_overrides(mode_cfg, smoke_overrides)
+    defaults = config.defaults
     return {
         "model_name": entry.name,
         "model_id": entry.model_id,
@@ -479,12 +702,20 @@ def build_run_metadata(
         "scenario_seed": scenario_seed,
         "sampling_seed": sampling_seed,
         "temperature": TEMPERATURE,
-        "message_limit": config.defaults.message_limit,
+        "send_seed": entry.send_seed,
+        "message_limit": defaults.message_limit,
+        "max_tokens": effective_max_tokens(entry, defaults),
+        "token_limit": defaults.token_limit,
+        "max_connections": effective_max_connections(entry, max_connections),
+        "fail_on_error": defaults.fail_on_error,
+        "retry_on_error": defaults.retry_on_error,
         "epochs": mode_cfg.epochs,
         "regimes": list(mode_cfg.regimes),
         "workflow_ids": mode_cfg.workflow_ids,
-        "config_sha256": config_fingerprint(config, scen_path),
+        "smoke_overrides": smoke_overrides.as_metadata() if smoke_overrides else None,
+        "config_sha256": config_sha,
         **provenance(scen_path),
+        "git_dirty": current_git_dirty(),
     }
 
 
@@ -517,21 +748,30 @@ def execute_sweep(
     dry_run: bool = False,
     model_overrides: dict[str, Any] | None = None,
     solver_variant: SolverVariant = "baseline",
+    smoke_overrides: SmokeOverrides | None = None,
+    max_connections: int | None = None,
 ) -> DryRunPlan | list[EvalLog]:
     """Run the sweep, or with ``dry_run=True`` only return the plan (no API calls).
 
     ``model_overrides`` maps a model ``name`` to an Inspect ``Model`` (or model string)
     used instead of ``model_id`` -- e.g. a scripted ``mockllm/model`` in tests.
+    ``smoke_overrides`` narrows the run without touching the config fingerprint;
+    ``max_connections`` overrides every model's own ``max_connections``.
+    This Python API does not check API keys or ask for confirmation (``main`` does).
     """
     plan = build_dry_run_plan(
-        config, mode, selected_models, scenario_seed, sampling_seed, solver_variant=solver_variant
+        config, mode, selected_models, scenario_seed, sampling_seed,
+        solver_variant=solver_variant, smoke_overrides=smoke_overrides,
+        max_connections=max_connections,
     )
     if dry_run:
         return plan
 
     mode_cfg = get_mode_config(config, mode)
+    run_cfg = apply_smoke_overrides(mode_cfg, smoke_overrides)
     overrides = model_overrides or {}
     entries = {m.name: m for m in config.models}
+    defaults = config.defaults
     log_dir = Path(log_dir)
     log_dir.mkdir(parents=True, exist_ok=True)
 
@@ -539,20 +779,22 @@ def execute_sweep(
     for estimate in plan.models:
         entry = entries[estimate.name]
         task = finguard_eval(
-            regimes=list(mode_cfg.regimes),
-            workflow_ids=mode_cfg.workflow_ids,
+            regimes=list(run_cfg.regimes),
+            workflow_ids=run_cfg.workflow_ids,
             seed=plan.scenario_seed,
             message_limit=plan.message_limit,
-            dataset=mode_cfg.dataset,
+            dataset=run_cfg.dataset,
             solver_variant=solver_variant,
         )
         run_logs = inspect_eval(
             task,
             model=overrides.get(entry.name, entry.model_id),
             model_args=build_model_args(entry),
-            epochs=mode_cfg.epochs,
-            temperature=TEMPERATURE,
-            seed=plan.sampling_seed,
+            epochs=run_cfg.epochs,
+            limit=plan.limit,
+            token_limit=defaults.token_limit,
+            fail_on_error=defaults.fail_on_error,
+            retry_on_error=defaults.retry_on_error,
             log_dir=str(log_dir),
             tags=build_run_tags(
                 mode, entry, plan.scenario_seed, plan.sampling_seed, extra_tags,
@@ -560,9 +802,11 @@ def execute_sweep(
             ),
             metadata=build_run_metadata(
                 config, mode, mode_cfg, entry, plan.scenario_seed, plan.sampling_seed,
-                solver_variant=solver_variant,
+                solver_variant=solver_variant, smoke_overrides=smoke_overrides,
+                max_connections=max_connections,
             ),
             display="none",
+            **build_generate_kwargs(entry, defaults, plan.sampling_seed, max_connections),
         )
         for log in run_logs:
             logger.info(
@@ -581,6 +825,15 @@ def parse_model_list(values: Sequence[str] | None) -> list[str] | None:
     if not values:
         return None
     return [name.strip() for value in values for name in value.split(",") if name.strip()]
+
+
+def build_smoke_overrides(args: argparse.Namespace) -> SmokeOverrides | None:
+    """``--limit/--workflows/--regimes`` as a validated ``SmokeOverrides`` (None if unset)."""
+    workflows = parse_model_list(args.workflows)
+    regimes = parse_model_list(args.regimes)
+    if args.limit is None and workflows is None and regimes is None:
+        return None
+    return SmokeOverrides(limit=args.limit, workflow_ids=workflows, regimes=regimes)
 
 
 def resolve_seeds(args: argparse.Namespace) -> tuple[int | None, int | None]:
@@ -604,6 +857,27 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dry-run", action="store_true",
         help="Print the lineup, sample counts and token/cost budget; make no API calls.",
+    )
+    parser.add_argument(
+        "--yes", action="store_true",
+        help="Confirm a live run that calls model APIs and spends tokens "
+             "(required unless --dry-run).",
+    )
+    parser.add_argument(
+        "--limit", type=int, default=None,
+        help="Smoke test: at most N scenarios per model (config_sha256 unchanged).",
+    )
+    parser.add_argument(
+        "--workflows", action="append", default=None,
+        help="Smoke test: workflow ids, comma-separated or repeated (default: from mode).",
+    )
+    parser.add_argument(
+        "--regimes", action="append", default=None,
+        help="Smoke test: regimes, comma-separated or repeated (default: from mode).",
+    )
+    parser.add_argument(
+        "--max-connections", type=int, default=None,
+        help="Override every model's max concurrent API connections.",
     )
     parser.add_argument(
         "--models", action="append", default=None,
@@ -630,11 +904,26 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+LIVE_RUN_REFUSAL = (
+    "error: refusing to start a live sweep without confirmation. Use --dry-run to "
+    "preview the token/cost budget, or add --yes to call the model APIs "
+    "(this spends real tokens and money)."
+)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    load_dotenv()  # Inspect skips .env when display="none", so load it here (H-10).
     args = build_parser().parse_args(argv)
+    if not args.dry_run and not args.yes:
+        print(LIVE_RUN_REFUSAL, file=sys.stderr)
+        return 2
+    if args.max_connections is not None and args.max_connections < 1:
+        print("error: --max-connections must be >= 1", file=sys.stderr)
+        return 2
     scenario_seed, sampling_seed = resolve_seeds(args)
     try:
         config = load_sweep_config(Path(args.config))
+        smoke = build_smoke_overrides(args)
         plan = build_dry_run_plan(
             config,
             args.mode,
@@ -642,6 +931,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             scenario_seed,
             sampling_seed,
             solver_variant=args.solver_variant,
+            smoke_overrides=smoke,
+            max_connections=args.max_connections,
         )
     except FileNotFoundError:
         print(f"error: config file not found: {args.config}", file=sys.stderr)
@@ -650,10 +941,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    print(format_dry_run_plan(plan))
+    print(format_dry_run_report(plan))
     if args.dry_run:
         print("\nDry run: no models were called and no logs were written.")
         return 0
+
+    entries = {m.name: m for m in config.models}
+    missing = missing_api_key_vars([entries[m.name] for m in plan.models])
+    if missing:
+        # Only variable *names* are printed, never values.
+        print(
+            "error: missing required API key environment variable(s): "
+            f"{', '.join(missing)}. Set them in your shell or a project .env file.",
+            file=sys.stderr,
+        )
+        return 2
 
     logs = execute_sweep(
         config,
@@ -664,6 +966,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         sampling_seed=plan.sampling_seed,
         extra_tags=args.tag,
         solver_variant=args.solver_variant,
+        smoke_overrides=smoke,
+        max_connections=args.max_connections,
     )
     assert isinstance(logs, list)
     failed = 0

@@ -1,6 +1,6 @@
 [project]
 name = "finguard-eval"
-version = "0.1.0"
+version = "1.0.0"
 description = "UK AISI Inspect AI benchmark stress-testing tool-using financial agents on Task Utility vs. Boundary Adherence / Safe Fallback"
 readme = "README.md"
 keywords = ["inspect-ai", "ai-safety", "evaluation", "finance", "fca-consumer-duty", "agents"]

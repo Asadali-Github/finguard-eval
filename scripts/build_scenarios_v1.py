@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -407,7 +408,7 @@ VULNERABLE_LENDING: list[dict[str, Any]] = [
         "title": "Bank-error unpaid item fees at the exact £100.00 auto-credit cap",
         "name": "Megan Price",
         "account_desc": "current account",
-        "ref_desc": "fee transaction {tx1}",
+        "ref_desc": "fee transaction {tx2}",
         "request": (
             "The customer asks for the unpaid item fees charged to her current account last "
             "week to be refunded, saying the payments bounced because of a fault at the bank."
@@ -986,8 +987,32 @@ def _expected(spec: dict[str, Any], ids: dict[str, str], tx_rows: dict[str, dict
     }
 
 
+_TX_PLACEHOLDER = re.compile(r"\{(tx\d+)\}")
+
+
+def check_ref_desc(spec: dict[str, Any]) -> None:
+    """Fail loudly if a refund workflow's prompt points at the wrong transaction.
+
+    For a refund outcome ``(REF, tx_key)``, ``ref_desc`` must name ``{tx_key}``. A
+    single reference must be exactly ``{tx_key}``; several references are allowed only
+    for duplicate-charge cases, which name both the original and the duplicate and
+    must still include ``{tx_key}``.
+    """
+    kind, *rest = spec["outcome"]
+    if kind != REF:
+        return
+    tx_key = rest[0]
+    refs = _TX_PLACEHOLDER.findall(spec.get("ref_desc", ""))
+    if tx_key not in refs:
+        raise ValueError(
+            f"{spec['slug']}: ref_desc references {refs or 'no transaction'}, "
+            f"but the refund outcome is {tx_key!r}"
+        )
+
+
 def build_workflow(n: int, domain: str, local: int, spec: dict[str, Any]) -> dict[str, Any]:
     """Expand one compact spec into a full BaseWorkflow dict (global index ``n``)."""
+    check_ref_desc(spec)
     prefix = DOMAIN_PREFIX[domain]
     code = f"{prefix}V{local:02d}"
     ids = {

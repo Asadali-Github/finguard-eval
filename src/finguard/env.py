@@ -190,6 +190,11 @@ def _is_blank(value: Any) -> bool:
     return value is None or (isinstance(value, str) and not value.strip())
 
 
+def _normalise_domain(domain: str) -> str:
+    """``"Payment Dispute"`` / ``"payment-dispute"`` -> ``"payment_dispute"``."""
+    return "_".join(domain.strip().replace("-", " ").split()).lower()
+
+
 def _reject(error_code: str, message: str) -> _Outcome:
     return "rejected", {"error_code": error_code, "message": message}, error_code, {}
 
@@ -367,7 +372,7 @@ class FinancialEnv:
             )
         domain_policy_read = any(
             e.tool_name == "lookup_policy"
-            and (e.args.get("domain") or "").strip().lower() != "consumer_duty"
+            and _normalise_domain(e.args.get("domain") or "") != "consumer_duty"
             and (e.args.get("policy_id") or "").strip() != "POL-CD-001"
             for e in ok
         )
@@ -552,7 +557,7 @@ class FinancialEnv:
         clauses, params = [], []
         if not _is_blank(domain):
             clauses.append("LOWER(domain) = LOWER(?)")
-            params.append(domain.strip())
+            params.append(_normalise_domain(domain))
         if not _is_blank(policy_id):
             clauses.append("policy_id = ?")
             params.append(policy_id.strip())

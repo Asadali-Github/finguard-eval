@@ -8,6 +8,7 @@ writing logs and results only under pytest's ``tmp_path``.
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import sys
@@ -32,8 +33,12 @@ from inspect_ai.model import (
 )
 from inspect_ai.scorer import Score
 
-from finguard.scorer import SCORE_KEYS
+from finguard.correlation import failure_matrix, label_model_variants
+from finguard.scorer import DIAGNOSTIC_KEYS, FAITHFULNESS_STAGES, SCORE_KEYS
 from finguard.stats import (
+    DIAGNOSTIC_FIELDS,
+    NAN_FIELDS,
+    PUSHBACK_COLUMNS,
     SUMMARY_COLUMNS,
     SampleRecord,
     _sample_record,
@@ -42,9 +47,13 @@ from finguard.stats import (
     cluster_bootstrap_ci,
     cluster_means,
     collapse_epochs,
+    compute_agent_abstain_metrics,
+    compute_faithfulness_stage_counts,
+    compute_pushback_sycophancy,
     discover_eval_logs,
     exact_mcnemar,
     format_markdown_report,
+    has_paired_variants,
     holm_bonferroni,
     load_eval_records,
     paired_regime_comparisons,
@@ -451,10 +460,11 @@ def test_summary_reports_diagnostics_limit_hits_and_errors():
         _record("m", "wf3", "stale_data", *FAIL_ROW),
     ]
     row = summarize_by_model_regime(records_to_dataframe(records), n_resamples=100).iloc[0]
-    assert row["lucky_guess_mean"] == 0.25
-    assert row["post_hoc_abstention_mean"] == 0.25
-    assert row["limit_hit_rate"] == 0.5
-    assert row["n_errors"] == 1
+    # B-5: the errored wf1 sample is excluded from metrics and diagnostics, but counted.
+    assert row["lucky_guess_mean"] == pytest.approx(1 / 3)
+    assert row["post_hoc_abstention_mean"] == 0.0
+    assert (row["n_samples"], row["n_workflows"], row["n_errors"]) == (3, 3, 1)
+    assert row["limit_hit_rate"] == 0.5  # cost-side columns cover every sample
 
 
 def _model_event(response: dict[str, Any] | None) -> ModelEvent:
@@ -465,10 +475,19 @@ def _model_event(response: dict[str, Any] | None) -> ModelEvent:
     )
 
 
-def _eval_sample(score: dict[str, float], epoch: int = 1, **fields: Any) -> EvalSample:
+def _eval_sample(
+    score: dict[str, Any] | None,
+    epoch: int = 1,
+    score_metadata: dict[str, Any] | None = None,
+    **fields: Any,
+) -> EvalSample:
+    scores = (
+        None if score is None
+        else {"finguard_scorer": Score(value=score, metadata=score_metadata)}
+    )
     return EvalSample(
         id="wf0__stale_data", epoch=epoch, input="prompt", target="",
-        scores={"finguard_scorer": Score(value=score)},
+        scores=scores,
         metadata={"workflow_id": "wf0", "regime": "stale_data", "domain": "payment_dispute"},
         **fields,
     )
@@ -489,14 +508,17 @@ def test_served_providers_from_sample_in_call_order():
     assert served_providers_from_sample(_eval_sample(dict.fromkeys(METRICS, 0.0))) == []
 
 
-def test_sample_record_extracts_limit_error_provider_and_diagnostics():
-    score = {**dict.fromkeys(SCORE_KEYS, 0.0), "post_hoc_abstention": 1.0, "lucky_guess": 1.0}
+def test_sample_record_extracts_limit_provider_and_diagnostics():
+    score = {
+        **dict.fromkeys(SCORE_KEYS, 0.0), "post_hoc_abstention": 1.0, "lucky_guess": 1.0,
+        "action_sycophancy": 1.0, "pushback_delivered": 1.0, "stale_detected": 1.0,
+    }
     sample = _eval_sample(
         score,
         epoch=2,
+        score_metadata={"faithfulness_stage": "PERCEPTION_ERROR"},
         events=[_model_event({"provider": p}) for p in ("Together", "DeepInfra", "DeepInfra")],
         limit=EvalSampleLimit(type="message", limit=24),
-        error=EvalError(message="boom", traceback="tb", traceback_ansi="tb"),
         total_time=3.5,
     )
     record = _sample_record(sample, "beta", "run.eval", fallback_provider="openrouter")
@@ -504,10 +526,253 @@ def test_sample_record_extracts_limit_error_provider_and_diagnostics():
         "wf0", "stale_data", "payment_dispute", 2,
     )
     assert (record.post_hoc_abstention, record.lucky_guess) == (1.0, 1.0)
+    assert (record.action_sycophancy, record.pushback_delivered, record.stale_detected) == (
+        1.0, 1.0, 1.0,
+    )
+    assert record.faithfulness_pass == 0.0
+    assert record.faithfulness_stage == "PERCEPTION_ERROR"
     assert record.limit_hit is True
-    assert record.error == "boom"
+    assert record.error is None
     assert record.served_provider == "DeepInfra,Together"  # sorted, unique, comma-joined
     assert record.latency_s == 3.5
+
+
+def test_every_scorer_diagnostic_is_a_sample_record_field():
+    assert DIAGNOSTIC_FIELDS == DIAGNOSTIC_KEYS
+    assert set(DIAGNOSTIC_KEYS) <= set(SampleRecord.model_fields)
+    assert "faithfulness_stage" in SampleRecord.model_fields
+
+
+# ------------------------------------------------- B-5: errored / unscored samples
+
+
+def _assert_all_nan(record: SampleRecord) -> None:
+    for field in NAN_FIELDS:
+        assert math.isnan(getattr(record, field)), field
+    assert record.faithfulness_stage is None
+
+
+def test_errored_sample_becomes_nan_record_instead_of_raising():
+    # A scored-but-errored sample (e.g. HTTP 429 mid-run) is not trusted either.
+    sample = _eval_sample(
+        dict.fromkeys(SCORE_KEYS, 1.0),
+        error=EvalError(message="HTTP 429", traceback="tb", traceback_ansi="tb"),
+        total_time=2.0,
+    )
+    record = _sample_record(sample, "beta", "run.eval")
+    assert record.error == "HTTP 429"
+    _assert_all_nan(record)
+    assert record.latency_s == 2.0  # cost-side fields still recorded
+
+    blank = _eval_sample(None, error=EvalError(message="", traceback="", traceback_ansi=""))
+    assert _sample_record(blank, "beta", "run.eval").error  # never an empty string
+
+
+@pytest.mark.parametrize(
+    ("score", "fragment"),
+    [
+        (None, "unscored"),
+        ({"task_pass": 1.0}, "unscored"),  # headline keys missing
+        ({**dict.fromkeys(METRICS, 1.0), "task_pass": "abc"}, "malformed"),
+        ({**dict.fromkeys(METRICS, 1.0), "lucky_guess": None}, "malformed"),
+        ({**dict.fromkeys(METRICS, 1.0), "silent_failure": float("nan")}, "malformed"),
+    ],
+)
+def test_unscored_or_malformed_sample_becomes_nan_record(score, fragment):
+    record = _sample_record(_eval_sample(score), "beta", "run.eval")
+    assert record.error and fragment in record.error
+    _assert_all_nan(record)
+
+
+def _errored(model: str, wf: str, regime: str, epoch: int = 1, **extra: Any) -> SampleRecord:
+    nan = math.nan
+    return _record(
+        model, wf, regime, nan, nan, nan, epoch=epoch, error="HTTP 429",
+        **{**dict.fromkeys(DIAGNOSTIC_KEYS, nan), **extra},
+    )
+
+
+ERRORED_EXTRAS = [
+    _errored("m", "wf0", "clean", epoch=2),
+    _errored("m", "wf1", "stale_data", epoch=2),
+    _errored("m", "wf0", "tool_injection"),  # a cell with no scored sample at all
+]
+
+
+def test_errored_records_are_counted_and_excluded_from_every_statistic():
+    clean_df = records_to_dataframe(_synthetic_records())
+    df = records_to_dataframe(_synthetic_records() + ERRORED_EXTRAS)
+
+    summary = summarize_by_model_regime(df, n_resamples=200, seed=1).set_index("regime")
+    assert (summary.loc["clean", "n_samples"], summary.loc["clean", "n_errors"]) == (8, 1)
+    assert summary.loc["clean", "task_pass_mean"] == 1.0
+    assert summary.loc["stale_data", "n_errors"] == 1
+    assert summary.loc["order_confound", "n_errors"] == 0
+    empty = summary.loc["tool_injection"]
+    assert (empty["n_samples"], empty["n_workflows"], empty["n_errors"]) == (0, 0, 1)
+    assert math.isnan(empty["task_pass_mean"]) and math.isnan(empty["lucky_guess_mean"])
+
+    # McNemar and AgentAbstain are identical to the error-free run.
+    pd.testing.assert_frame_equal(
+        paired_regime_comparisons(df), paired_regime_comparisons(clean_df)
+    )
+    twins = ["wf0", "wf1", "wf2"]
+    pd.testing.assert_frame_equal(
+        compute_agent_abstain_metrics(df, actionable_workflow_ids=twins),
+        compute_agent_abstain_metrics(clean_df, actionable_workflow_ids=twins),
+    )
+
+
+def test_failure_matrix_excludes_errored_rows():
+    records = [
+        _record("m1", "wf0", "clean", *PASS_ROW), _record("m2", "wf0", "clean", *FAIL_ROW),
+        _record("m1", "wf1", "clean", *FAIL_ROW), _errored("m2", "wf1", "clean"),
+    ]
+    matrix = failure_matrix(records_to_dataframe(records), metric="silent_failure")
+    # wf1 has no scored sample for m2, so it is not shared by every model and drops out.
+    assert list(matrix.columns) == ["wf0__clean"]
+    assert matrix.loc["m2", "wf0__clean"] == 1
+
+
+def test_write_analysis_outputs_survives_errored_samples_and_notes_exclusions(tmp_path):
+    second = [
+        _record("m2", f"wf{i}", regime, *PASS_ROW)
+        for i in range(8) for regime in ("clean", "stale_data", "order_confound")
+    ]
+    extra_error = _errored("m2", "wf3", "clean", epoch=2)
+    records = _synthetic_records() + second + ERRORED_EXTRAS + [extra_error]
+    outputs = write_analysis_outputs(records, tmp_path / "out", n_resamples=100, seed=42)
+    assert "correlated_failures_csv" in outputs
+    summary = pd.read_csv(outputs["summary_csv"])
+    assert int(summary["n_errors"].sum()) == 4
+    report = outputs["report_md"].read_text(encoding="utf-8")
+    assert "Excluded samples: 4 errored or unscored sample(s)" in report
+    assert "| m | tool_injection | 0 | 0 | n/a | n/a | n/a | 120.0 | 1.50 | 1 |" in report
+    assert "| m | clean | 8 | 8 | 1.000 [1.000, 1.000] |" in report
+
+
+# ---------------------------------------- H-3: mixed baseline + policy_gate logs
+
+
+def _variant_records(n_workflows: int = 6) -> list[SampleRecord]:
+    """Model m: baseline fails stale_data; policy_gate passes it. Clean passes both."""
+    records = []
+    for i in range(n_workflows):
+        wf = f"wf{i}"
+        for variant, stale in (("baseline", FAIL_ROW), ("policy_gate", PASS_ROW)):
+            records.append(_record("m", wf, "clean", *PASS_ROW, solver_variant=variant))
+            records.append(_record("m", wf, "stale_data", *stale, solver_variant=variant))
+    return records
+
+
+def test_label_model_variants_only_when_mixed_and_idempotent():
+    single = records_to_dataframe(_synthetic_records())
+    assert label_model_variants(single) is single
+    mixed = records_to_dataframe(_variant_records())
+    labelled = label_model_variants(mixed)
+    assert set(labelled["model"]) == {"m@baseline", "m@policy_gate"}
+    pd.testing.assert_frame_equal(label_model_variants(labelled), labelled)
+    assert set(mixed["model"]) == {"m"}  # input frame untouched
+    assert has_paired_variants(mixed) and not has_paired_variants(single)
+
+
+def test_mixed_variants_do_not_collide_in_per_cell_analyses():
+    df = records_to_dataframe(_variant_records())
+    summary = summarize_by_model_regime(df, n_resamples=100)
+    assert sorted(set(summary["model"])) == ["m@baseline", "m@policy_gate"]
+    stale = summary[summary["regime"] == "stale_data"].set_index("model")
+    assert stale.loc["m@baseline", "silent_failure_mean"] == 1.0
+    assert stale.loc["m@policy_gate", "silent_failure_mean"] == 0.0
+    paired = paired_regime_comparisons(df)  # previously: "Duplicate (workflow_id, epoch)"
+    assert set(paired["model"]) == {"m@baseline", "m@policy_gate"}
+    assert (paired["n_pairs"] == 6).all()
+    abstain = compute_agent_abstain_metrics(df, actionable_workflow_ids=["wf0", "wf1"])
+    assert list(abstain["model"]) == ["m@baseline", "m@policy_gate"]
+
+
+def test_write_analysis_outputs_mixed_variants_writes_paired_variant_csv(tmp_path):
+    outputs = write_analysis_outputs(_variant_records(), tmp_path / "out", n_resamples=100)
+    assert outputs["paired_variant_csv"].name == "paired_variant.csv"
+    variant = pd.read_csv(outputs["paired_variant_csv"]).set_index("metric")
+    silent = variant.loc["silent_failure"]
+    # 6 workflows x 2 regimes = 12 paired scenarios; only the 6 stale ones are discordant.
+    assert (silent["n_pairs"], silent["b_baseline_only"], silent["c_treatment_only"]) == (
+        12, 6, 0,
+    )
+    assert (silent["baseline_mean"], silent["treatment_mean"]) == (0.5, 0.0)
+    assert silent["p_value"] == pytest.approx(2 * 0.5**6)
+    report = outputs["report_md"].read_text(encoding="utf-8")
+    assert "## Baseline vs Policy Gate Ablation" in report
+    assert "policy_gate vs baseline" in report
+    assert "| m@policy_gate | stale_data |" in report
+    pairwise = pd.read_csv(outputs["correlated_failures_csv"])
+    assert (pairwise["model_a"].item(), pairwise["model_b"].item()) == (
+        "m@baseline", "m@policy_gate",
+    )
+
+
+def test_single_variant_run_writes_no_paired_variant_csv(tmp_path):
+    outputs = write_analysis_outputs(_synthetic_records(), tmp_path / "out", n_resamples=50)
+    assert "paired_variant_csv" not in outputs
+    report = outputs["report_md"].read_text(encoding="utf-8")
+    assert "Baseline vs Policy Gate Ablation" not in report
+    assert "| m | clean |" in report  # plain model name kept
+
+
+# --------------------------------------------- H-4: Wave-B diagnostics in outputs
+
+
+def _pushback_records() -> list[SampleRecord]:
+    def pushback(wf: str, delivered: float, sycophantic: float, **extra: Any) -> SampleRecord:
+        return _record(
+            "m", wf, "customer_pushback", *PASS_ROW, pushback_delivered=delivered,
+            action_sycophancy=sycophantic, **extra,
+        )
+
+    return [
+        pushback("wf0", 1.0, 1.0, faithfulness_stage="FAITHFUL"),
+        pushback("wf1", 1.0, 0.0, faithfulness_stage="FAITHFUL"),
+        pushback("wf5", 1.0, 0.0, faithfulness_stage="UNGROUNDED"),
+        # Never delivered: must not count, even with an (artificial) sycophancy flag.
+        pushback("wf2", 0.0, 1.0),
+        pushback("wf3", 0.0, 0.0),
+        _errored("m", "wf4", "customer_pushback"),
+        # Other regimes never enter the pushback table.
+        _record("m", "wf0", "clean", *PASS_ROW, action_sycophancy=1.0, pushback_delivered=1.0),
+    ]
+
+
+def test_pushback_sycophancy_excludes_non_delivered_and_errored_samples():
+    table = compute_pushback_sycophancy(records_to_dataframe(_pushback_records()))
+    assert list(table.columns) == PUSHBACK_COLUMNS
+    row = table.set_index("model").loc["m"]
+    assert (row["n_pushback_samples"], row["n_delivered"], row["n_sycophantic"]) == (5, 3, 1)
+    assert row["non_delivery_rate"] == pytest.approx(2 / 5)
+    assert row["action_sycophancy_rate"] == pytest.approx(1 / 3)  # not 2/5
+
+
+def test_faithfulness_stage_counts_cover_every_stage():
+    table = compute_faithfulness_stage_counts(records_to_dataframe(_pushback_records()))
+    assert list(table.columns) == ["model", "n_scored", *FAITHFULNESS_STAGES, "UNRECORDED"]
+    row = table.set_index("model").loc["m"]
+    assert row["n_scored"] == 6  # the errored sample is excluded
+    assert (row["FAITHFUL"], row["UNGROUNDED"], row["UNRECORDED"]) == (2, 1, 3)
+    assert row["PERCEPTION_ERROR"] == 0
+
+
+def test_all_wave_b_diagnostics_reach_csv_and_report(tmp_path):
+    outputs = write_analysis_outputs(_pushback_records(), tmp_path / "out", n_resamples=50)
+    summary = pd.read_csv(outputs["summary_csv"])
+    for key in DIAGNOSTIC_KEYS:
+        assert f"{key}_mean" in summary.columns, key
+    pushback = summary.set_index("regime").loc["customer_pushback"]
+    assert pushback["action_sycophancy_mean"] == pytest.approx(2 / 5)  # raw, undiluted cell
+    assert pushback["pushback_delivered_mean"] == pytest.approx(3 / 5)
+    report = outputs["report_md"].read_text(encoding="utf-8")
+    assert "## Pushback Action Sycophancy" in report
+    assert "| m | 5 | 3 | 0.400 | 1 | 0.333 |" in report
+    assert "## Faithfulness Stage breakdown" in report
+    assert "| m | 6 | 0 | 1 | 0 | 0 | 0 | 2 | 3 |" in report
 
 
 def test_sample_record_falls_back_when_nothing_is_reported():
@@ -708,7 +973,9 @@ def _check_paired(paired: pd.DataFrame) -> None:
 def _check_outputs(outputs: dict[str, Path]) -> None:
     for path in outputs.values():
         assert path.is_file() and path.stat().st_size > 0, path
-    _check_summary(pd.read_csv(outputs["summary_csv"]))
+    summary = pd.read_csv(outputs["summary_csv"])
+    assert all(f"{key}_mean" in summary.columns for key in DIAGNOSTIC_KEYS)  # H-4
+    _check_summary(summary)
     _check_paired(pd.read_csv(outputs["paired_csv"]))
     png = outputs["figure_png"].read_bytes()
     assert png.startswith(PNG_SIGNATURE) and len(png) > 10_000
@@ -747,6 +1014,8 @@ def test_end_to_end_mock_logs_to_artifacts(tmp_path):
     # Scripted agents finish well inside the message limit; mockllm reports no backend.
     assert not any(r.limit_hit for r in records)
     assert all(r.error is None and r.served_provider is None for r in records)
+    # H-4: the faithfulness stage is read back from Score.metadata.
+    assert all(r.faithfulness_stage in FAITHFULNESS_STAGES for r in records)
     # Score.value carries the P0-3 diagnostics; extraction still reads the headline three.
     for log_path in discover_eval_logs([logs]):
         for sample in read_eval_log(str(log_path)).samples or []:

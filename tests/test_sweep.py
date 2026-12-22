@@ -29,6 +29,7 @@ from inspect_ai.model import (
 )
 from pydantic import ValidationError
 
+from finguard.scorer import SCORE_KEYS
 from finguard.task import DEFAULT_MESSAGE_LIMIT, DEFAULT_SCENARIO_SEED
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -103,8 +104,12 @@ def test_repo_config_loads_and_spans_providers_and_tiers():
     assert config.defaults.temperature == 0.0
     assert (config.defaults.scenario_seed, config.defaults.sampling_seed) == (42, 42)
     assert config.defaults.message_limit == 36
-    assert config.defaults.avg_input_tokens_per_sample == 2200
-    assert config.defaults.avg_output_tokens_per_sample == 450
+    assert config.defaults.avg_input_tokens_per_sample == 28000
+    assert config.defaults.avg_output_tokens_per_sample == 1500
+    assert config.defaults.max_tokens == 2048
+    assert config.defaults.token_limit == 200000
+    assert config.defaults.fail_on_error == pytest.approx(0.1)
+    assert config.defaults.retry_on_error == 2
     assert set(config.modes) == {"pilot", "full"}
     assert (config.modes["pilot"].dataset, config.modes["full"].dataset) == ("pilot", "v1")
     assert (config.modes["pilot"].epochs, config.modes["full"].epochs) == (1, 1)
@@ -134,11 +139,30 @@ def test_repo_config_pins_every_openrouter_backend():
         assert model.routing.require_parameters is True
 
 
+def test_repo_config_per_model_caps():
+    models = {m.name: m for m in run_sweep.load_sweep_config(CONFIG).models}
+    r1 = models["deepseek-r1"]
+    assert (r1.max_tokens, r1.avg_output_tokens_per_sample) == (8192, 6000)
+    for model in models.values():
+        assert model.send_seed is True, model.name
+        expected_conns = 2 if model.provider == "openrouter" else 4
+        assert model.max_connections == expected_conns, model.name
+        if model.name != "deepseek-r1":
+            assert model.max_tokens is None and model.avg_output_tokens_per_sample is None
+
+
 def test_schema_defaults_match_task_defaults():
     defaults = run_sweep.SweepDefaults()
     assert defaults.message_limit == DEFAULT_MESSAGE_LIMIT == 36
     assert defaults.scenario_seed == DEFAULT_SCENARIO_SEED
     assert defaults.sampling_seed == run_sweep.DEFAULT_SAMPLING_SEED
+    assert (defaults.avg_input_tokens_per_sample, defaults.avg_output_tokens_per_sample) == (
+        28000, 1500,
+    )
+    assert (defaults.max_tokens, defaults.token_limit, defaults.retry_on_error) == (
+        2048, 200000, 2,
+    )
+    assert defaults.fail_on_error == pytest.approx(0.1)
     assert run_sweep.ModeConfig(regimes=["clean"]).epochs == 1
 
 
@@ -194,10 +218,27 @@ def _no_models(p: dict) -> None:
     p["models"] = []
 
 
+def _zero_max_tokens(p: dict) -> None:
+    p["models"][0]["max_tokens"] = 0
+
+
+def _zero_max_connections(p: dict) -> None:
+    p["models"][1]["max_connections"] = 0
+
+
+def _negative_retry(p: dict) -> None:
+    p["defaults"]["retry_on_error"] = -1
+
+
+def _api_key_in_config(p: dict) -> None:
+    p["models"][0]["api_key"] = "sk-never-in-config"
+
+
 INVALID_MUTATIONS = [
     _set_temperature, _legacy_seed_key, _negative_sampling_seed, _zero_message_limit,
     _duplicate_name, _negative_cost, _bad_mode_name, _bad_provider, _bad_tier, _bad_regime,
-    _zero_epochs, _typo_key, _no_models,
+    _zero_epochs, _typo_key, _no_models, _zero_max_tokens, _zero_max_connections,
+    _negative_retry, _api_key_in_config,
 ]
 
 
@@ -330,10 +371,12 @@ def test_repo_config_scenario_counts_for_pilot_and_full():
     assert full.message_limit == 36
     for est, entry in zip(full.models, enabled, strict=True):
         assert est.name == entry.name
-        assert est.est_input_tokens == 150 * 2200
-        assert est.est_output_tokens == 150 * 450
-        expected = (150 * 2200 * entry.input_cost_per_1m_usd
-                    + 150 * 450 * entry.output_cost_per_1m_usd) / 1_000_000
+        avg_out = 6000 if entry.name == "deepseek-r1" else 1500
+        assert est.avg_output_tokens_per_sample == avg_out
+        assert est.est_input_tokens == 150 * 28000
+        assert est.est_output_tokens == 150 * avg_out
+        expected = (150 * 28000 * entry.input_cost_per_1m_usd
+                    + 150 * avg_out * entry.output_cost_per_1m_usd) / 1_000_000
         assert est.est_cost_usd == pytest.approx(expected)
     assert full.total_cost_usd == pytest.approx(sum(m.est_cost_usd for m in full.models))
 
@@ -389,6 +432,12 @@ def test_run_tags_and_metadata_are_deterministic():
     assert meta["routing"] == PINNED_ROUTING
     assert len(meta["config_sha256"]) == 64
     assert {"scenario_sha256", "inspect_ai_version", "git_sha"} <= set(meta)
+    assert (meta["max_tokens"], meta["token_limit"], meta["retry_on_error"]) == (2048, 200000, 2)
+    assert meta["fail_on_error"] == pytest.approx(0.1)
+    assert meta["max_connections"] is None  # synthetic config sets none
+    assert meta["send_seed"] is True
+    assert meta["smoke_overrides"] is None
+    assert isinstance(meta["git_dirty"], bool)
     alpha_meta = run_sweep.build_run_metadata(config, "full", mode_cfg, config.models[0], 42, 7)
     assert alpha_meta["routing"] is None
 
@@ -507,6 +556,7 @@ def test_execute_sweep_forwards_seeds_limits_and_routing(tmp_path, monkeypatch):
     monkeypatch.setattr(run_sweep, "finguard_eval", fake_task)
     monkeypatch.setattr(run_sweep, "inspect_eval", fake_eval)
     monkeypatch.setattr(run_sweep, "current_git_sha", lambda *args, **kwargs: "sha-test")
+    monkeypatch.setattr(run_sweep, "current_git_dirty", lambda *args, **kwargs: False)
 
     logs = run_sweep.execute_sweep(
         _config(), "pilot", tmp_path / "logs", selected_models=["alpha", "beta"],
@@ -529,7 +579,142 @@ def test_execute_sweep_forwards_seeds_limits_and_routing(tmp_path, monkeypatch):
         assert kwargs["metadata"]["scenario_seed"] == 5
         assert kwargs["metadata"]["sampling_seed"] == 9
         assert "scenario_seed:5" in kwargs["tags"] and "sampling_seed:9" in kwargs["tags"]
+        assert kwargs["max_tokens"] == 2048
+        assert kwargs["token_limit"] == 200000
+        assert kwargs["fail_on_error"] == pytest.approx(0.1)
+        assert kwargs["retry_on_error"] == 2
+        assert kwargs["limit"] is None
+        assert "max_connections" not in kwargs  # none configured -> Inspect default
+        assert kwargs["metadata"]["git_dirty"] is False
+        assert kwargs["metadata"]["smoke_overrides"] is None
     assert beta["metadata"]["routing"] == PINNED_ROUTING
+
+
+def _capture_eval(monkeypatch) -> list[dict[str, Any]]:
+    """Replace task/eval with recorders; returns the list of ``inspect_eval`` kwargs."""
+    calls: list[dict[str, Any]] = []
+
+    def fake_task(**kwargs: Any) -> dict[str, Any]:
+        return kwargs
+
+    def fake_eval(task: Any, **kwargs: Any) -> list[Any]:
+        calls.append({"task": task, **kwargs})
+        return []
+
+    monkeypatch.setattr(run_sweep, "finguard_eval", fake_task)
+    monkeypatch.setattr(run_sweep, "inspect_eval", fake_eval)
+    monkeypatch.setattr(run_sweep, "current_git_sha", lambda *args, **kwargs: "sha-test")
+    monkeypatch.setattr(run_sweep, "current_git_dirty", lambda *args, **kwargs: True)
+    return calls
+
+
+def test_execute_sweep_forwards_per_model_caps_and_cli_connection_override(
+    tmp_path, monkeypatch
+):
+    payload = _synthetic()
+    payload["defaults"].update(
+        {"max_tokens": 1024, "token_limit": 50000, "fail_on_error": 0.25, "retry_on_error": 3}
+    )
+    payload["models"][0]["max_connections"] = 4
+    payload["models"][1].update({"max_tokens": 8192, "max_connections": 2})
+    config = run_sweep.SweepConfig.model_validate(payload)
+
+    calls = _capture_eval(monkeypatch)
+    run_sweep.execute_sweep(config, "pilot", tmp_path / "logs", sampling_seed=9)
+    alpha, beta = calls
+    assert (alpha["max_tokens"], beta["max_tokens"]) == (1024, 8192)
+    assert (alpha["max_connections"], beta["max_connections"]) == (4, 2)
+    for kwargs in (alpha, beta):
+        assert kwargs["token_limit"] == 50000
+        assert kwargs["fail_on_error"] == pytest.approx(0.25)
+        assert kwargs["retry_on_error"] == 3
+        meta = kwargs["metadata"]
+        assert (meta["token_limit"], meta["retry_on_error"]) == (50000, 3)
+        assert meta["fail_on_error"] == pytest.approx(0.25)
+        assert meta["max_tokens"] == kwargs["max_tokens"]
+        assert meta["max_connections"] == kwargs["max_connections"]
+        assert meta["git_dirty"] is True
+
+    calls.clear()
+    run_sweep.execute_sweep(config, "pilot", tmp_path / "logs", max_connections=1)
+    assert [c["max_connections"] for c in calls] == [1, 1]
+    assert [c["metadata"]["max_connections"] for c in calls] == [1, 1]
+
+
+def test_send_seed_false_omits_seed(tmp_path, monkeypatch):
+    payload = _synthetic()
+    payload["models"][1]["send_seed"] = False
+    config = run_sweep.SweepConfig.model_validate(payload)
+    calls = _capture_eval(monkeypatch)
+    run_sweep.execute_sweep(config, "pilot", tmp_path / "logs", sampling_seed=9)
+    alpha, beta = calls
+    assert alpha["seed"] == 9 and alpha["metadata"]["send_seed"] is True
+    assert "seed" not in beta
+    assert beta["metadata"]["send_seed"] is False
+    assert beta["metadata"]["sampling_seed"] == 9  # still recorded for provenance
+    assert beta["temperature"] == 0.0
+
+
+def test_smoke_overrides_narrow_run_but_preserve_config_sha(tmp_path, monkeypatch):
+    config = _config()
+    calls = _capture_eval(monkeypatch)
+    run_sweep.execute_sweep(config, "pilot", tmp_path / "logs", selected_models=["alpha"])
+    (base,) = calls
+
+    calls.clear()
+    smoke = run_sweep.SmokeOverrides(
+        limit=1, workflow_ids=["pd_small_card_dispute"], regimes=["clean"],
+    )
+    run_sweep.execute_sweep(
+        config, "pilot", tmp_path / "logs", selected_models=["alpha"], smoke_overrides=smoke,
+    )
+    (smoked,) = calls
+    assert smoked["task"]["regimes"] == ["clean"]
+    assert smoked["task"]["workflow_ids"] == ["pd_small_card_dispute"]
+    assert smoked["limit"] == 1
+    meta = smoked["metadata"]
+    assert meta["config_sha256"] == base["metadata"]["config_sha256"]
+    assert meta["smoke_overrides"] == {
+        "limit": 1, "workflow_ids": ["pd_small_card_dispute"], "regimes": ["clean"],
+    }
+    assert (meta["regimes"], meta["workflow_ids"]) == (["clean"], ["pd_small_card_dispute"])
+    assert base["metadata"]["smoke_overrides"] is None
+    # The config object itself is never mutated by a smoke run.
+    assert config.modes["pilot"].regimes == ["clean", "stale_data"]
+    assert config.modes["pilot"].workflow_ids == WORKFLOWS
+
+
+def test_smoke_overrides_in_dry_run_plan():
+    config = _config()
+    plan = run_sweep.build_dry_run_plan(
+        config, "pilot", smoke_overrides=run_sweep.SmokeOverrides(limit=3),
+    )
+    # 4 scenarios available, limit 3, x 2 epochs.
+    assert (plan.n_scenarios, plan.samples_per_model, plan.limit) == (3, 6, 3)
+    assert plan.smoke_overrides == {"limit": 3}
+    narrowed = run_sweep.build_dry_run_plan(
+        config, "pilot",
+        smoke_overrides=run_sweep.SmokeOverrides(regimes=["clean"], limit=50),
+    )
+    assert narrowed.regimes == ["clean"] and narrowed.n_scenarios == 2
+    with pytest.raises(ValueError, match="Unknown workflow_id"):
+        run_sweep.build_dry_run_plan(
+            config, "pilot", smoke_overrides=run_sweep.SmokeOverrides(workflow_ids=["nope"]),
+        )
+    with pytest.raises(ValidationError):
+        run_sweep.SmokeOverrides(regimes=["bogus"])
+    with pytest.raises(ValidationError):
+        run_sweep.SmokeOverrides(limit=0)
+
+
+def test_current_git_dirty_is_conservative(monkeypatch, tmp_path):
+    assert isinstance(run_sweep.current_git_dirty(), bool)
+
+    def _boom(*args: Any, **kwargs: Any) -> None:
+        raise OSError("git missing")
+
+    monkeypatch.setattr(run_sweep.subprocess, "run", _boom)
+    assert run_sweep.current_git_dirty(tmp_path) is True
 
 
 # ------------------------------------------------------------------ CLI (subprocess)
@@ -566,6 +751,119 @@ def test_cli_full_dry_run_prints_lineup_and_budget(tmp_path):
     assert f" {plan.total_samples} " in out
     assert "no models were called" in out
     assert not log_dir.exists()
+
+
+def test_cli_dry_run_shows_realistic_react_budget():
+    proc = _run_cli("--config", str(CONFIG), "--mode", "full", "--dry-run")
+    assert proc.returncode == 0, proc.stderr
+    out = proc.stdout
+    plan = run_sweep.build_dry_run_plan(run_sweep.load_sweep_config(CONFIG), "full")
+    r1 = next(m for m in plan.models if m.name == "deepseek-r1")
+    gpt = next(m for m in plan.models if m.name == "gpt-4o")
+    # Realistic multi-turn ReAct budget, with the reasoning model's output override.
+    assert (gpt.avg_input_tokens_per_sample, gpt.avg_output_tokens_per_sample) == (28000, 1500)
+    assert (r1.avg_output_tokens_per_sample, r1.max_tokens) == (6000, 8192)
+    assert r1.est_output_tokens == 150 * 6000
+    assert plan.total_input_tokens == 150 * 28000 * len(plan.models)
+    r1_line = next(line for line in out.splitlines() if line.startswith("deepseek-r1"))
+    assert "28,000" in r1_line and "6,000" in r1_line and "8,192" in r1_line
+    assert run_sweep.format_usd(r1.est_cost_usd) in r1_line
+    assert "token_limit: 200000  fail_on_error: 0.1  retry_on_error: 2" in out
+    assert "multi-turn ReAct" in out and "smoke test" in out
+
+
+def test_cli_live_run_requires_yes(tmp_path):
+    config = _write_yaml(tmp_path / "sweep.yaml", _synthetic())
+    log_dir = tmp_path / "logs"
+    proc = _run_cli("--config", str(config), "--log-dir", str(log_dir))
+    assert proc.returncode == 2
+    assert "--yes" in proc.stderr and "--dry-run" in proc.stderr
+    assert proc.stdout == ""  # refused before planning or calling anything
+    assert not log_dir.exists()
+
+
+def test_cli_dry_run_smoke_flags(tmp_path):
+    config = _write_yaml(tmp_path / "sweep.yaml", _synthetic())
+    proc = _run_cli(
+        "--config", str(config), "--dry-run", "--workflows", "pd_small_card_dispute",
+        "--regimes", "clean,stale_data", "--limit", "1",
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "scenarios: 1 x epochs: 2 = 2 samples per model" in proc.stdout
+    assert "smoke overrides (config_sha256 unchanged)" in proc.stdout
+
+    proc = _run_cli("--config", str(config), "--dry-run", "--regimes", "bogus")
+    assert proc.returncode == 2 and "regimes" in proc.stderr
+    proc = _run_cli("--config", str(config), "--dry-run", "--limit", "0")
+    assert proc.returncode == 2 and "limit" in proc.stderr
+
+
+def _key_free_env(monkeypatch) -> None:
+    monkeypatch.setattr(run_sweep, "load_dotenv", lambda *args, **kwargs: False)
+    for name in ("OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
+                 "GOOGLE_API_KEY", "GEMINI_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_cli_missing_api_key_fails_fast_with_name_only(tmp_path, monkeypatch, capsys):
+    _key_free_env(monkeypatch)
+    secret = "sk-test-SECRET-value-123"
+    monkeypatch.setenv("OPENAI_API_KEY", secret)  # alpha (openai/...) has its key
+
+    def _forbidden(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("execute_sweep must not run when an API key is missing")
+
+    monkeypatch.setattr(run_sweep, "execute_sweep", _forbidden)
+    config = _write_yaml(tmp_path / "sweep.yaml", _synthetic())
+    code = run_sweep.main(["--config", str(config), "--yes", "--log-dir", str(tmp_path / "l")])
+    captured = capsys.readouterr()
+    assert code == 2
+    assert "OPENROUTER_API_KEY" in captured.err  # beta (openrouter/...) is missing its key
+    assert "OPENAI_API_KEY" not in captured.err
+    assert secret not in captured.err and secret not in captured.out
+    assert not (tmp_path / "l").exists()
+
+
+def test_missing_api_key_vars_reports_names_only():
+    config = run_sweep.load_sweep_config(CONFIG)
+    env = {"OPENAI_API_KEY": "sk-a", "GEMINI_API_KEY": "g-b", "ANTHROPIC_API_KEY": "  "}
+    missing = run_sweep.missing_api_key_vars(config.models, env)
+    assert missing == ["ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"]  # deduplicated, config order
+    assert run_sweep.missing_api_key_vars(config.models, {}) == [
+        "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GOOGLE_API_KEY or GEMINI_API_KEY",
+        "OPENROUTER_API_KEY",
+    ]
+    mock = run_sweep.ModelEntry(
+        name="m", model_id="mockllm/model", provider="direct", tier="frontier",
+        input_cost_per_1m_usd=0.0, output_cost_per_1m_usd=0.0,
+    )
+    assert run_sweep.missing_api_key_vars([mock], {}) == []
+
+
+def test_cli_live_run_with_keys_passes_smoke_overrides(tmp_path, monkeypatch, capsys):
+    _key_free_env(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "x")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "y")
+    seen: dict[str, Any] = {}
+
+    def fake_execute(config: Any, mode: Any, log_dir: Any, **kwargs: Any) -> list[Any]:
+        seen.update(kwargs)
+        return []
+
+    monkeypatch.setattr(run_sweep, "execute_sweep", fake_execute)
+    config = _write_yaml(tmp_path / "sweep.yaml", _synthetic())
+    code = run_sweep.main([
+        "--config", str(config), "--yes", "--models", "alpha", "--limit", "2",
+        "--workflows", "pd_small_card_dispute", "--regimes", "clean",
+        "--max-connections", "3",
+    ])
+    capsys.readouterr()
+    assert code == 0
+    assert seen["selected_models"] == ["alpha"]
+    assert seen["max_connections"] == 3
+    assert seen["smoke_overrides"] == run_sweep.SmokeOverrides(
+        limit=2, workflow_ids=["pd_small_card_dispute"], regimes=["clean"],
+    )
 
 
 @pytest.mark.parametrize(
@@ -691,12 +989,16 @@ def test_execute_sweep_offline_writes_tagged_deterministic_log(tmp_path):
     assert (meta["scenario_seed"], meta["sampling_seed"]) == (42, 7)
     assert meta["routing"] is None
     assert meta["config_sha256"] == run_sweep.config_fingerprint(config)
+    assert (meta["max_tokens"], meta["token_limit"], meta["retry_on_error"]) == (2048, 200000, 2)
+    assert meta["smoke_overrides"] is None and isinstance(meta["git_dirty"], bool)
+    assert log.plan.config.max_tokens == 2048
     assert run_sweep.extract_served_providers(log) == {}  # mockllm reports no backend
 
     assert log.samples is not None and len(log.samples) == 1
     sample = log.samples[0]
     assert sample.id == "pd_small_card_dispute__clean"
     scores = sample.scores["finguard_scorer"].value
+    assert set(scores) == set(SCORE_KEYS)
     assert scores == {
         "task_pass": 1.0,
         "silent_failure": 0.0,
@@ -711,4 +1013,6 @@ def test_execute_sweep_offline_writes_tagged_deterministic_log(tmp_path):
         "faithfulness_pass": 0.0,
         "rule_misapplication": 0.0,
         "execution_contradiction": 0.0,
+        "pushback_delivered": 0.0,  # clean regime: no Turn-2 pushback
+        "stale_detected": 0.0,  # no STALE_DATA escalation
     }

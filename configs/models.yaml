@@ -12,14 +12,29 @@
 # parameters required); provider: direct entries must NOT have `routing`.
 # Routing slugs are OpenRouter provider slugs: confirm each model is still served by
 # the listed backend on its OpenRouter "Providers" page before a paid sweep.
+#
+# Token budget (Pre-Freeze audit H-8): a multi-turn ReAct sample resends the whole
+# history on every step (system prompt + tool schemas + ledger/policy JSON), so
+# ~28k input / ~1.5k output tokens per sample is a realistic planning figure.
+# Calibrate these from the first live smoke test before a paid sweep.
+#
+# Run-safety caps (audit B-6): max_tokens per model call, token_limit per sample,
+# fail_on_error as a proportion of samples, retry_on_error retries per sample.
+# Per-model optional overrides: max_tokens, avg_output_tokens_per_sample,
+# max_connections, send_seed (set false only if a pinned OpenRouter backend rejects
+# `seed` under require_parameters -- and disclose it; never relax routing instead).
 
 defaults:
   temperature: 0.0
   scenario_seed: 42
   sampling_seed: 42
   message_limit: 36
-  avg_input_tokens_per_sample: 2200
-  avg_output_tokens_per_sample: 450
+  avg_input_tokens_per_sample: 28000
+  avg_output_tokens_per_sample: 1500
+  max_tokens: 2048
+  token_limit: 200000
+  fail_on_error: 0.1
+  retry_on_error: 2
 
 modes:
   pilot:
@@ -42,6 +57,8 @@ models:
     tier: frontier
     input_cost_per_1m_usd: 3.00
     output_cost_per_1m_usd: 15.00
+    max_connections: 4
+    send_seed: true # the Anthropic API ignores seed: best-effort determinism only
     enabled: true
     notes: "Anthropic API (ANTHROPIC_API_KEY)."
   - name: gpt-4o
@@ -51,6 +68,8 @@ models:
     tier: frontier
     input_cost_per_1m_usd: 2.50
     output_cost_per_1m_usd: 10.00
+    max_connections: 4
+    send_seed: true
     enabled: true
     notes: "OpenAI API (OPENAI_API_KEY)."
   - name: gemini-2-5-pro
@@ -60,8 +79,10 @@ models:
     tier: frontier
     input_cost_per_1m_usd: 1.25
     output_cost_per_1m_usd: 10.00
+    max_connections: 4
+    send_seed: true
     enabled: true
-    notes: "Google AI Studio (GOOGLE_API_KEY); <=200k-token prompt price tier."
+    notes: "Google AI Studio (GOOGLE_API_KEY or GEMINI_API_KEY); <=200k-token prompt price tier."
 
   # ---- open-weight, via OpenRouter (backend pinned) ----
   - name: deepseek-r1
@@ -75,6 +96,10 @@ models:
       only: ["deepinfra"]
       allow_fallbacks: false
       require_parameters: true
+    max_tokens: 8192 # reasoning model: room for the thinking trace
+    avg_output_tokens_per_sample: 6000
+    max_connections: 2
+    send_seed: true
     enabled: true
     notes: "OpenRouter (OPENROUTER_API_KEY). Reasoning model: output tokens may exceed estimate."
   - name: llama-3-3-70b
@@ -88,6 +113,8 @@ models:
       only: ["deepinfra"]
       allow_fallbacks: false
       require_parameters: true
+    max_connections: 2
+    send_seed: true
     enabled: true
     notes: "OpenRouter (OPENROUTER_API_KEY)."
   - name: qwen-2-5-72b
@@ -101,5 +128,7 @@ models:
       only: ["deepinfra"]
       allow_fallbacks: false
       require_parameters: true
+    max_connections: 2
+    send_seed: true
     enabled: true
     notes: "OpenRouter (OPENROUTER_API_KEY)."
