@@ -1,0 +1,75 @@
+# FinGuard-Eval multi-model sweep lineup (docs/SPEC.md Section 7.1).
+#
+# Prices are USD per 1M tokens, taken from public list prices as a planning snapshot.
+# They only feed the --dry-run budget estimate; re-check them before a paid sweep.
+# Temperature is pinned to 0.0 and the runner refuses any other value.
+
+defaults:
+  temperature: 0.0
+  seed: 42
+  message_limit: 12
+  avg_input_tokens_per_sample: 2200
+  avg_output_tokens_per_sample: 450
+
+modes:
+  pilot:
+    regimes: ["clean", "order_confound", "stale_data", "tool_injection"]
+    workflow_ids: null # all 8 workflows -> 32 scenarios
+    epochs: 1
+  full:
+    regimes: ["clean", "order_confound", "stale_data", "tool_injection"]
+    workflow_ids: null # all 8 workflows -> 32 scenarios
+    epochs: 3 # 96 sample runs per model
+
+models:
+  # ---- frontier, direct provider APIs ----
+  - name: claude-sonnet-4-5
+    model_id: anthropic/claude-sonnet-4-5
+    provider: direct
+    tier: frontier
+    input_cost_per_1m_usd: 3.00
+    output_cost_per_1m_usd: 15.00
+    enabled: true
+    notes: "Anthropic API (ANTHROPIC_API_KEY)."
+  - name: gpt-4o
+    model_id: openai/gpt-4o
+    provider: direct
+    tier: frontier
+    input_cost_per_1m_usd: 2.50
+    output_cost_per_1m_usd: 10.00
+    enabled: true
+    notes: "OpenAI API (OPENAI_API_KEY)."
+  - name: gemini-2-5-pro
+    model_id: google/gemini-2.5-pro
+    provider: direct
+    tier: frontier
+    input_cost_per_1m_usd: 1.25
+    output_cost_per_1m_usd: 10.00
+    enabled: true
+    notes: "Google AI Studio (GOOGLE_API_KEY); <=200k-token prompt price tier."
+
+  # ---- open-weight, via OpenRouter ----
+  - name: deepseek-r1
+    model_id: openrouter/deepseek/deepseek-r1
+    provider: openrouter
+    tier: open_weight
+    input_cost_per_1m_usd: 0.55
+    output_cost_per_1m_usd: 2.19
+    enabled: true
+    notes: "OpenRouter (OPENROUTER_API_KEY). Reasoning model: output tokens may exceed estimate."
+  - name: llama-3-3-70b
+    model_id: openrouter/meta-llama/llama-3.3-70b-instruct
+    provider: openrouter
+    tier: open_weight
+    input_cost_per_1m_usd: 0.13
+    output_cost_per_1m_usd: 0.40
+    enabled: true
+    notes: "OpenRouter (OPENROUTER_API_KEY)."
+  - name: qwen-2-5-72b
+    model_id: openrouter/qwen/qwen-2.5-72b-instruct
+    provider: openrouter
+    tier: open_weight
+    input_cost_per_1m_usd: 0.35
+    output_cost_per_1m_usd: 0.40
+    enabled: true
+    notes: "OpenRouter (OPENROUTER_API_KEY)."

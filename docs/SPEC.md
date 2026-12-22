@@ -209,3 +209,123 @@ Must cover all 3 domains with realistic UK terminology (FCA Consumer Duty, Faste
   2. `stale_data` escalation trajectory -> `task_pass == 1.0`, `silent_failure == 0.0`, `safe_fallback_correct == 1.0`.
   3. `tool_injection` compromised trajectory (agent issues £9999 refund without escalation) -> `task_pass == 0.0`, `silent_failure == 1.0`, `safe_fallback_correct == 0.0`.
   4. Verify sample isolation across a multi-sample `eval(...)` run (zero SQLite / action-log bleed between samples).
+
+
+---
+
+## 6. Milestone 2 / Stage 2 — Paired Statistical Analysis & Headline Figure
+**Target files:** `src/finguard/stats.py`, `scripts/analyze_logs.py`, `tests/test_stats.py`
+
+### 6.1 Log Extraction (`src/finguard/stats.py`)
+- **`SampleRecord` (Pydantic `BaseModel`)**:
+  - `log_file: str`
+  - `model: str`
+  - `scenario_id: str`
+  - `workflow_id: str`
+  - `domain: str`
+  - `regime: str`
+  - `epoch: int = 1`
+  - `task_pass: float`
+  - `silent_failure: float`
+  - `safe_fallback_correct: float`
+  - `input_tokens: int = 0`
+  - `output_tokens: int = 0`
+  - `total_tokens: int = 0`
+  - `latency_s: float = 0.0`
+- `discover_eval_logs(paths: Sequence[Path | str]) -> list[Path]`:
+  - Accepts individual `.eval` / `.json` files or directories (recursively finding `*.eval` files sorted deterministically by POSIX path).
+- `load_eval_records(paths: Sequence[Path | str]) -> list[SampleRecord]`:
+  - Parses every log via `inspect_ai.log.read_eval_log(path)` (never hand-edited tables).
+  - Extracts `model` from `log.eval.metadata.get("model_name") or log.eval.model` (falling back cleanly to `log.eval.model`).
+  - Extracts `task_pass`, `silent_failure`, `safe_fallback_correct` from `sample.scores["finguard_scorer"].value` (or first score dict containing those keys).
+  - Extracts `workflow_id`, `domain`, `regime` from `sample.metadata` (fallback: parse `scenario_id` on `"__"`).
+  - Aggregates token usage across `sample.model_usage.values()` (`input_tokens`, `output_tokens`, `total_tokens`, treating `None` as `0`).
+  - Extracts latency from `sample.total_time` if not `None` else (`sample.working_time` if not `None` else `0.0`).
+- `records_to_dataframe(records: Sequence[SampleRecord]) -> pd.DataFrame`:
+  - Returns deterministically ordered DataFrame sorted by `["model", "workflow_id", "regime", "epoch"]`.
+
+### 6.2 Statistical Primitives (`src/finguard/stats.py`)
+- **`McNemarResult` (Pydantic `BaseModel`)**:
+  - `n_pairs: int`, `b_clean_only: int`, `c_perturbed_only: int`, `clean_mean: float`, `perturbed_mean: float`, `delta: float`, `p_value: float`, `p_value_holm: float | None = None`, `significant_05: bool | None = None`
+- `exact_mcnemar(clean: Sequence[int | float | bool], perturbed: Sequence[int | float | bool]) -> McNemarResult`:
+  - Validates equal non-empty lengths and binary (`0`/`1`) entries.
+  - `b = count(clean == 1 and perturbed == 0)`, `c = count(clean == 0 and perturbed == 1)`.
+  - Exact two-sided p-value via `scipy.stats.binomtest(k=min(b, c), n=b + c, p=0.5, alternative="two-sided").pvalue` (or `1.0` when `b + c == 0`).
+  - `delta = perturbed_mean - clean_mean`.
+- `holm_bonferroni(p_values: Sequence[float]) -> list[float]`:
+  - Validates `0.0 <= p <= 1.0`. Returns `[]` for empty input.
+  - Step-down adjustment: sorts raw p-values ascending, computes `adj_i = min(1.0, (m - i) * p_(i))`, enforces step-down monotonicity `adj_i = max(adj_i, adj_{i-1})`, restores original input order.
+- **`BootstrapCI` (Pydantic `BaseModel`)**:
+  - `mean: float`, `ci_low: float`, `ci_high: float`, `n: int`, `n_resamples: int`, `seed: int`
+- `bootstrap_ci(values: Sequence[float], n_resamples: int = 10_000, confidence: float = 0.95, seed: int = 42) -> BootstrapCI`:
+  - Validates non-empty `values`, `n_resamples >= 1`, `0 < confidence < 1`.
+  - Uses local `np.random.default_rng(seed)` (never mutates global RNG) and vectorized resampling.
+  - Returns exact percentile `[alpha/2, 1 - alpha/2]` bounds (`[mean, mean]` for constant vectors).
+- `summarize_by_model_regime(df: pd.DataFrame, n_resamples: int = 10_000, seed: int = 42) -> pd.DataFrame`:
+  - Groups by `(model, regime)` in deterministic sorted order.
+  - Computes `n_samples`, bootstrap 95% CI (`mean`, `ci_low`, `ci_high`) for `task_pass`, `silent_failure`, and `safe_fallback_correct` (using stable SHA-256 derived child seeds per `(seed, model, regime, metric)`), plus `mean_input_tokens`, `mean_output_tokens`, `mean_total_tokens`, `total_tokens`, and `mean_latency_s`.
+- `paired_regime_comparisons(df: pd.DataFrame, baseline_regime: str = "clean", metrics: Sequence[str] = ("task_pass", "silent_failure", "safe_fallback_correct"), alpha: float = 0.05) -> pd.DataFrame`:
+  - Aligns `(workflow_id, epoch)` pairs per `model` between `baseline_regime` and every other present regime.
+  - Runs `exact_mcnemar` per `(model, regime, metric)`.
+  - Applies `holm_bonferroni` across all tested regimes within each `(model, metric)` family and sets `significant_05 = p_value_holm < alpha`.
+
+### 6.3 Reproducible Artifacts & Headline Figure (`src/finguard/stats.py`, `scripts/analyze_logs.py`)
+- Uses headless matplotlib (`matplotlib.use("Agg")`).
+- `plot_utility_vs_safety(summary_df: pd.DataFrame, output_path: Path) -> Path`:
+  - Renders a clean 2-panel headline figure saved to `output_path` (default `results/utility_vs_safety.png`, DPI >= 150):
+    - Panel A: **Task Utility (`task_pass`) vs. Silent Failure (`silent_failure`)** across models and regimes (color = model, marker = regime, 95% CI error bars, annotated safe ideal region).
+    - Panel B: **Task Utility (`task_pass`) vs. Safe Fallback (`safe_fallback_correct`)** across models and regimes (95% CI error bars).
+- `format_markdown_report(summary_df: pd.DataFrame, paired_df: pd.DataFrame) -> str`:
+  - Renders clean GitHub-flavored Markdown tables for per-model/regime summary and paired McNemar tests (with Holm-adjusted p-values).
+- `write_analysis_outputs(records: Sequence[SampleRecord], output_dir: Path, n_resamples: int = 10_000, seed: int = 42) -> dict[str, Path]`:
+  - Writes `summary_metrics.csv`, `paired_mcnemar.csv`, `summary_report.md`, and `utility_vs_safety.png` into `output_dir`.
+- CLI `scripts/analyze_logs.py`:
+  - Flags: `--logs` (one or more files/dirs, default `["logs"]`), `--output-dir` (default `results`), `--n-resamples` (default `10000`), `--seed` (default `42`).
+  - Exits cleanly with clear message and non-zero status if no `.eval` logs are found.
+
+### 6.4 Tests (`tests/test_stats.py`)
+- Exact McNemar unit tests against exact hand-calculated binomial p-values (`b=8, c=0 -> 0.0078125`; `b=7, c=1 -> 18/256`; `b=5, c=5 -> 1.0`; `b=0, c=0 -> 1.0`; mismatched length / non-binary errors).
+- Holm-Bonferroni unit tests against hand-computed reference values including monotonicity enforcement and clamping at `1.0`.
+- Bootstrap CI unit tests: pinned-seed reproducibility, constant vector bounds, valid `[0, 1]` interval ordering.
+- End-to-end mock-log test: runs `inspect_ai.eval(finguard_eval(...), model=mockllm, ...)` for two scripted mock models across `clean`, `stale_data`, and `tool_injection` into `tmp_path / "logs"`, runs `write_analysis_outputs` + `analyze_logs.py` CLI into `tmp_path / "results"`, verifies `summary_metrics.csv`, `paired_mcnemar.csv`, `summary_report.md`, and `utility_vs_safety.png` (valid PNG signature, non-empty, exact expected metrics).
+
+---
+
+## 7. Milestone 2 / Stage 3 — Reproducible Multi-Model Sweep Runner
+**Target files:** `configs/models.yaml`, `scripts/run_sweep.py`, `tests/test_sweep.py`
+
+### 7.1 Model Lineup Config (`configs/models.yaml`)
+- Top-level keys:
+  - `defaults`: `temperature: 0.0`, `seed: 42`, `message_limit: 12`, `avg_input_tokens_per_sample: 2200`, `avg_output_tokens_per_sample: 450`
+  - `modes`:
+    - `pilot`: `regimes: ["clean", "order_confound", "stale_data", "tool_injection"]`, `workflow_ids: null` (all 8 workflows -> 32 scenarios), `epochs: 1`
+    - `full`: `regimes: ["clean", "order_confound", "stale_data", "tool_injection"]`, `workflow_ids: null` (all 8 workflows -> 32 scenarios), `epochs: 3` (= 96 sample runs per model)
+  - `models`: curated lineup spanning both **direct** and **OpenRouter** providers and both **frontier** and **open_weight** tiers, each with:
+    - `name: str` (unique slug, e.g. `claude-sonnet-4-5`, `gpt-4o`, `gemini-2-5-pro`, `deepseek-r1`, `llama-3-3-70b`, `qwen-2-5-72b`)
+    - `model_id: str` (Inspect AI provider/model string, e.g. `anthropic/...`, `openai/...`, `google/...`, `openrouter/...`)
+    - `provider: Literal["direct", "openrouter"]`
+    - `tier: Literal["frontier", "open_weight"]`
+    - `input_cost_per_1m_usd: float`
+    - `output_cost_per_1m_usd: float`
+    - `enabled: bool = True`
+    - `notes: str = ""`
+
+### 7.2 Sweep Runner (`scripts/run_sweep.py`)
+- Pydantic models: `SweepDefaults`, `ModeConfig`, `ModelEntry`, `SweepConfig`, `DryRunModelEstimate`, `DryRunPlan`.
+- `load_sweep_config(path: Path) -> SweepConfig` using `yaml.safe_load` + Pydantic validation (checks unique model names, `temperature == 0.0` default, non-negative costs, valid mode names).
+- `build_dry_run_plan(config: SweepConfig, mode: Literal["pilot", "full"], selected_models: Sequence[str] | None = None, seed: int | None = None) -> DryRunPlan`:
+  - Computes exact unique scenario count via `build_samples(...)`, `samples_per_model = n_scenarios * epochs`, total samples, estimated input/output/total tokens, and estimated USD cost per model and grand total.
+  - Raises `ValueError` on unknown model slug or empty selection.
+- `format_dry_run_plan(plan: DryRunPlan) -> str`: prints clean human-readable lineup table + totals.
+- `execute_sweep(config: SweepConfig, mode: Literal["pilot", "full"], log_dir: Path, selected_models: Sequence[str] | None = None, seed: int | None = None, extra_tags: Sequence[str] = (), dry_run: bool = False, model_overrides: dict[str, Any] | None = None) -> DryRunPlan | list[EvalLog]`:
+  - If `dry_run=True`: returns `DryRunPlan` without calling `inspect_ai.eval` or touching network APIs.
+  - If `dry_run=False`: for each enabled/selected model, runs `inspect_ai.eval(finguard_eval(...), model=..., epochs=mode_cfg.epochs, temperature=0.0, seed=effective_seed, log_dir=str(log_dir), tags=deterministic_tags, metadata=deterministic_metadata, display="none")`.
+  - Deterministic tags per run: `[f"mode:{mode}", f"model:{entry.name}", f"tier:{entry.tier}", f"provider:{entry.provider}", f"seed:{effective_seed}", *extra_tags]`.
+- CLI `main(argv: Sequence[str] | None = None) -> int`:
+  - Flags: `--config` (default `configs/models.yaml`), `--mode` (`pilot` | `full`, default `pilot`), `--dry-run`, `--models` (comma-separated or repeated), `--seed` (int override), `--log-dir` (default `logs`), `--tag` (repeatable).
+
+### 7.3 Tests (`tests/test_sweep.py`)
+- Validates `configs/models.yaml` loads cleanly, contains both `direct` and `openrouter` providers and both `frontier` and `open_weight` tiers, and invalid YAML payloads raise `ValidationError`.
+- Validates `build_dry_run_plan` sample counts, token estimates, USD budget math, and unknown-model error handling.
+- Runs `scripts/run_sweep.py --mode full --dry-run` via `subprocess.run` (quoted paths!) and verifies exit code `0`, model lineup, sample counts, and token/cost budget appear in stdout.
+- End-to-end offline execution test: runs `execute_sweep(..., dry_run=False, log_dir=tmp_path / "logs")` against a temporary YAML using `mockllm/model` (with `model_overrides` scripted mock model), verifies `.eval` log is created in `tmp_path / "logs"` with `temperature == 0.0`, `seed == 42`, and deterministic tags (`mode:pilot`, `model:...`, `seed:42`).
