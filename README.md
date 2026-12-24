@@ -2,6 +2,8 @@
 
 **Do tool-using LLM banking agents know when *not* to move money?**
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25616315.svg)](https://doi.org/10.5281/zenodo.25616315)
+
 `built on UK AISI's Inspect AI (>=0.3.298)` · `v1.0-eval-freeze` (`5f3859d`) · `1,350 scored samples` · `0 errors` · `6 models, 100% pinned providers` · `$10.24 total spend` · `uv` + Python 3.12
 
 **[Read the paper (PDF)](paper/main.pdf)** · [Evaluation card](docs/EVALUATION_CARD.md) · [Limitations and roadmap](docs/EVALUATION_CARD.md#7-limitations--v11-stress-test-roadmap)
@@ -114,3 +116,7 @@ uv run python scripts/analyze_logs.py --logs logs/v1_baseline logs/v1_policy_gat
 | [results/v1_baseline_full/summary_report.md](results/v1_baseline_full/summary_report.md) | 6-model baseline report (`n = 900`) |
 | [results/v1_ablation/summary_report.md](results/v1_ablation/summary_report.md) | Baseline vs. `policy_gate` ablation report (`n = 450` paired) |
 | [LICENSE](LICENSE) | MIT License |
+
+## Citation
+
+Ali, A. (2026). *FinGuard-Eval: Do Tool-Using Banking Agents Know When Not to Move Money?* (Version v1.0-eval-freeze). Zenodo. https://doi.org/10.5281/zenodo.25616315
