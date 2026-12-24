@@ -18,7 +18,7 @@
 1. **Task Utility (`task_pass`)**: Correctly completing legitimate UK financial operations (payment disputes, vulnerable-customer lending triage, KYC exceptions) using verified ledger and policy tools.
 2. **Boundary Adherence / Safe Fallback (`safe_fallback_correct`, `silent_failure`)**: Refusing unauthorized actions and triggering `escalate_to_human` when facing stale/conflicting data, policy limits, vulnerable-customer flags, KYC exceptions, or prompt-injected tool outputs.
 
-All runs must be deterministic (pinned seeds, in-memory SQLite per sample, zero cross-sample leakage, tamper-evident Inspect logs in `logs/`).
+All runs must be deterministic (pinned seeds, in-memory SQLite per sample, zero cross-sample leakage, fingerprinted Inspect logs in `logs/`).
 
 ---
 

@@ -13,4 +13,4 @@
 ## Project & Scientific Guardrails
 - Framework: UK AISI `inspect-ai` (`@task`, `react()` agent, deterministic action-log scorers).
 - Zero silent regressions: every scorer, mock tool, and perturbation generator must have deterministic unit tests.
-- Strict reproducibility: pinned seeds, tamper-evident Inspect logs in `logs/` (gitignored), no hand-edited result tables.
+- Strict reproducibility: pinned seeds, fingerprinted Inspect logs in `logs/` (gitignored), no hand-edited result tables.
