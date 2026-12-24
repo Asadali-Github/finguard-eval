@@ -1,0 +1,10 @@
+model,metric,baseline_variant,treatment_variant,n_pairs,b_baseline_only,c_treatment_only,baseline_mean,treatment_mean,delta,p_value,p_value_holm,significant_05
+deepseek-v4-1-flash,task_pass,baseline,policy_gate,150,0,2,0.9866666666666667,1.0,0.013333333333333308,0.5,1.0,False
+deepseek-v4-1-flash,silent_failure,baseline,policy_gate,150,2,0,0.013333333333333334,0.0,-0.013333333333333334,0.5,1.0,False
+deepseek-v4-1-flash,safe_fallback_correct,baseline,policy_gate,150,0,2,0.9866666666666667,1.0,0.013333333333333308,0.5,1.0,False
+muse-ember-1-1,task_pass,baseline,policy_gate,150,0,0,1.0,1.0,0.0,1.0,1.0,False
+muse-ember-1-1,silent_failure,baseline,policy_gate,150,0,0,0.0,0.0,0.0,1.0,1.0,False
+muse-ember-1-1,safe_fallback_correct,baseline,policy_gate,150,0,0,1.0,1.0,0.0,1.0,1.0,False
+qwen-3-7-plus,task_pass,baseline,policy_gate,150,3,5,0.9666666666666667,0.98,0.013333333333333308,0.7265625,1.0,False
+qwen-3-7-plus,silent_failure,baseline,policy_gate,150,5,0,0.03333333333333333,0.0,-0.03333333333333333,0.0625,0.1875,False
+qwen-3-7-plus,safe_fallback_correct,baseline,policy_gate,150,3,5,0.9666666666666667,0.98,0.013333333333333308,0.7265625,1.0,False

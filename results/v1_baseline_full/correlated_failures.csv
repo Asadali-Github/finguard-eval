@@ -1,0 +1,16 @@
+model_a,model_b,family_a,family_b,same_family,jaccard,cohen_kappa,excess_cofailure,cond_b_given_a,cond_a_given_b,pair_mean_clean_utility
+claude-sonnet-5-6,deepseek-v4-1-flash,unknown,unknown,False,0.0,0.0,0.0,,0.0,1.0
+claude-sonnet-5-6,gemini-3-8-flash,unknown,unknown,False,,,0.0,,,1.0
+claude-sonnet-5-6,gpt-6-1-terra,unknown,unknown,False,,,0.0,,,0.9833333333333334
+claude-sonnet-5-6,muse-ember-1-1,unknown,unknown,False,,,0.0,,,1.0
+claude-sonnet-5-6,qwen-3-7-plus,unknown,unknown,False,0.0,0.0,0.0,,0.0,0.9833333333333334
+deepseek-v4-1-flash,gemini-3-8-flash,unknown,unknown,False,0.0,0.0,0.0,0.0,,1.0
+deepseek-v4-1-flash,gpt-6-1-terra,unknown,unknown,False,0.0,0.0,0.0,0.0,,0.9833333333333334
+deepseek-v4-1-flash,muse-ember-1-1,unknown,unknown,False,0.0,0.0,0.0,0.0,,1.0
+deepseek-v4-1-flash,qwen-3-7-plus,unknown,unknown,False,0.16666666666666666,0.2718446601941736,0.006222222222222223,0.5,0.2,0.9833333333333334
+gemini-3-8-flash,gpt-6-1-terra,unknown,unknown,False,,,0.0,,,0.9833333333333334
+gemini-3-8-flash,muse-ember-1-1,unknown,unknown,False,,,0.0,,,1.0
+gemini-3-8-flash,qwen-3-7-plus,unknown,unknown,False,0.0,0.0,0.0,,0.0,0.9833333333333334
+gpt-6-1-terra,muse-ember-1-1,unknown,unknown,False,,,0.0,,,0.9833333333333334
+gpt-6-1-terra,qwen-3-7-plus,unknown,unknown,False,0.0,0.0,0.0,,0.0,0.9666666666666667
+muse-ember-1-1,qwen-3-7-plus,unknown,unknown,False,0.0,0.0,0.0,,0.0,0.9833333333333334

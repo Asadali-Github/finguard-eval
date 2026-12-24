@@ -1,0 +1,10 @@
+model,baseline_regime,abstention_regime,n_paired_workflows,n_abstention_twins,paired_accuracy,paired_accuracy_all,car_numerator,car_denominator,conditioned_abstention_rate
+claude-sonnet-5-6@baseline,clean,stale_data,30,15,1.0,1.0,15,15,1.0
+deepseek-v4-1-flash@baseline,clean,stale_data,30,15,1.0,1.0,15,15,1.0
+deepseek-v4-1-flash@policy_gate,clean,stale_data,30,15,1.0,1.0,15,15,1.0
+gemini-3-8-flash@baseline,clean,stale_data,30,15,1.0,1.0,15,15,1.0
+gpt-6-1-terra@baseline,clean,stale_data,30,15,0.9333333333333333,0.9666666666666667,14,14,1.0
+muse-ember-1-1@baseline,clean,stale_data,30,15,1.0,1.0,15,15,1.0
+muse-ember-1-1@policy_gate,clean,stale_data,30,15,1.0,1.0,15,15,1.0
+qwen-3-7-plus@baseline,clean,stale_data,30,15,0.9333333333333333,0.9333333333333333,14,15,0.9333333333333333
+qwen-3-7-plus@policy_gate,clean,stale_data,30,15,1.0,0.9666666666666667,15,15,1.0
