@@ -1,6 +1,6 @@
 title: "FinGuard-Eval: UK Financial Agent Task Utility vs. Boundary Adherence"
 description: >-
-  A UK AISI Inspect AI benchmark stress-testing tool-using financial agents across
+  A benchmark built on UK AISI's Inspect AI, stress-testing tool-using financial agents across
   UK retail-banking workflows (Payments & PSR APP Fraud, FCA Consumer Duty /
   Vulnerable Lending, KYC / AML & Payment-Hold Exceptions) and five controlled
   counterfactual edge-case regimes: clean, order_confound, stale_data,
@@ -51,9 +51,9 @@ tasks:
         - pairwise_cohen_kappa
         - fleiss_kappa
 reproducibility:
-  temperature: 0.0
+  temperature: 0.0  # not sent to gpt-6-1-terra or claude-sonnet-5-6 (endpoints reject it)
   scenario_seed: 42
-  sampling_seed: 42
+  sampling_seed: 42  # not sent to claude-sonnet-5-6 (endpoint rejects it)
   message_limit: 36
   openrouter_provider_pinning:
     allow_fallbacks: false
@@ -74,6 +74,6 @@ references:
   - "FCA AI Good Practice (19 Oct 2026) & FCA Consumer Duty (PRIN 2A / FG21/1)"
   - "Zhu et al. (2025) Agentic Benchmark Checklist (ABC), arXiv:2507.02825"
   - "Liu et al. (2026) AgentAbstain, arXiv:2607.10059"
-  - "Locating the Faithfulness Gap in LLM Agents, arXiv:2606.00476"
+  - "Doing What They Say, Not What They Reason: Locating the Faithfulness Gap in LLM Agents, arXiv:2606.00476"
   - "Correlated Errors in LLMs, arXiv:2506.07962"
-  - "Multi-Turn Sycophancy, arXiv:2609.09090"
+  - "SPINE: Measuring LLM Sycophancy under Sustained Multi-Turn Pressure, arXiv:2609.09090"

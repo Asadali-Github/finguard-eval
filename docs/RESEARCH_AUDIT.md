@@ -1,3 +1,5 @@
+> Historical note; see the paper for checked references.
+
 # FinGuard-Eval — Research Audit (pre-Milestone 2.5)
 
 **Date:** 2026-12-22 · **Audited commit:** `fdf048e` (master, clean tree)

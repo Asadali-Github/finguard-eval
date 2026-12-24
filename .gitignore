@@ -1,8 +1,20 @@
 
 # FinGuard-Eval local artifacts
 .env
+.env.*
+!.env.example
+.vscode/
+results/v1_batch1/
 logs/
 .pytest_cache/
 .ruff_cache/
 __pycache__/
 *.py[cod]
+
+# LaTeX build artifacts
+paper/*.aux
+paper/*.log
+paper/*.out
+paper/*.fdb_latexmk
+paper/*.fls
+paper/*.synctex.gz
